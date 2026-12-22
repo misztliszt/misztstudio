@@ -24,6 +24,9 @@ function assertHttpUrl(url) {
   return u.href
 }
 
+/** Nenhum arquivo de configuração do yt-dlp (que poderia mandar executar programas) é lido. */
+const ytdlpArgs = (args) => ['--ignore-config', ...args]
+
 /** Seletores de formato: prefere H.264 + AAC (tocam direto na prévia, sem proxy). */
 const PRESETS = {
   best: ['-f', 'bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b', '--merge-output-format', 'mp4'],
@@ -45,7 +48,7 @@ class Downloader {
 
   run(args, { onLine, timeout } = {}) {
     return new Promise((resolve, reject) => {
-      const proc = spawn(this.exe, args, { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } })
+      const proc = spawn(this.exe, ytdlpArgs(args), { cwd: this.dir, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } })
       this.procs.add(proc)
       let out = ''
       let err = ''
@@ -225,4 +228,4 @@ function cleanError(stderr) {
   return (err || lines[0] || '').replace(/^ERROR:\s*/, '').replace(/\[\w+\]\s*[\w-]+:\s*/, '').trim()
 }
 
-module.exports = { Downloader, assertHttpUrl }
+module.exports = { Downloader, assertHttpUrl, ytdlpArgs }

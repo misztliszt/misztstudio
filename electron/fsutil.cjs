@@ -1,6 +1,13 @@
 // Gravação de arquivos que não pode corromper o que já existe.
 
 const fs = require('node:fs')
+const crypto = require('node:crypto')
+
+/** Nome de cache para algo derivado de um arquivo: muda se o arquivo ou os parâmetros mudarem. */
+function fileCacheKey(filePath, ...parts) {
+  const { size, mtimeMs } = fs.statSync(filePath)
+  return crypto.createHash('sha1').update(JSON.stringify([filePath, size, mtimeMs, ...parts])).digest('hex').slice(0, 16)
+}
 
 /**
  * Grava `data` em `target` sem nunca deixar o arquivo pela metade: escreve num provisório ao lado,
@@ -37,4 +44,4 @@ function writeFileAtomic(target, data, { backup = false } = {}) {
   }
 }
 
-module.exports = { writeFileAtomic }
+module.exports = { writeFileAtomic, fileCacheKey }

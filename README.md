@@ -119,6 +119,7 @@ npm run typecheck
 Gerar o instalador (`release/MisztStudio-Setup-<versão>.exe`):
 
 ```bash
+npx install-electron   # uma vez: o Electron não é baixado no npm install
 npm run dist
 ```
 

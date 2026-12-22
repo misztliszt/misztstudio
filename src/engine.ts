@@ -22,7 +22,7 @@ export class PlaybackEngine {
   private canvas: HTMLCanvasElement | null = null
   private project: Project | null = null
   private elements = new Map<string, { el: MediaEl; src: string }>()
-  private images = new Map<string, HTMLImageElement>()
+  private images = new Map<string, { img: HTMLImageElement; src: string }>()
   private luts = new Map<string, Lut | 'loading' | 'error'>()
   private lutRenderer: LutRenderer | null = null
   private time = 0
@@ -103,18 +103,40 @@ export class PlaybackEngine {
     return entry.el
   }
 
+  private vignetteCanvas?: HTMLCanvasElement
+
+  /** Recorte do clipe com a vinheta aplicada só onde há imagem (`source-atop` preserva o alfa). */
+  private vignetted(source: CanvasImageSource, crop: readonly [number, number, number, number], w: number, h: number, amount: number): HTMLCanvasElement {
+    const layer = (this.vignetteCanvas ??= document.createElement('canvas'))
+    layer.width = Math.ceil(w)
+    layer.height = Math.ceil(h)
+    const ctx = layer.getContext('2d')!
+    ctx.drawImage(source, ...crop, 0, 0, layer.width, layer.height)
+    const cx = layer.width / 2
+    const cy = layer.height / 2
+    const grad = ctx.createRadialGradient(cx, cy, Math.min(w, h) * 0.25, cx, cy, Math.hypot(w, h) / 2)
+    grad.addColorStop(0, 'rgba(0,0,0,0)')
+    grad.addColorStop(1, `rgba(0,0,0,${0.85 * amount})`)
+    ctx.globalCompositeOperation = 'source-atop'
+    ctx.fillStyle = grad
+    ctx.fillRect(0, 0, layer.width, layer.height)
+    return layer
+  }
+
   private image(mediaId: string): HTMLImageElement | null {
     const media = this.project?.media[mediaId]
     if (!media) return null
-    let img = this.images.get(mediaId)
-    if (!img) {
-      img = new Image()
+    let entry = this.images.get(mediaId)
+    // A URL muda quando a mídia é relocalizada: a imagem antiga (quebrada) não serve mais.
+    if (!entry || entry.src !== media.url) {
+      const img = new Image()
       img.crossOrigin = 'anonymous'
       img.src = media.url
       img.onload = () => this.draw()
-      this.images.set(mediaId, img)
+      entry = { img, src: media.url }
+      this.images.set(mediaId, entry)
     }
-    return img
+    return entry.img
   }
 
   private lut(path: string): Lut | null {
@@ -262,26 +284,16 @@ export class PlaybackEngine {
       const blur = fx?.blur ? ` blur(${(fx.blur * H * q) / 1080}px)` : ''
       const css = cssFilter(clip.color)
       ctx.filter = css === 'none' && !blur ? 'none' : `${css === 'none' ? '' : css}${blur}`.trim()
-      ctx.drawImage(
-        source,
+      const crop = [
         g.crop.left * srcW,
         g.crop.top * srcH,
         srcW * (1 - g.crop.left - g.crop.right),
         srcH * (1 - g.crop.top - g.crop.bottom),
-        -w / 2,
-        -h / 2,
-        w,
-        h,
-      )
+      ] as const
+      // Vinheta: escurece as bordas da camada sem cobrir as áreas transparentes (como na exportação).
+      if (fx?.vignette) ctx.drawImage(this.vignetted(source, crop, w, h, fx.vignette), -w / 2, -h / 2, w, h)
+      else ctx.drawImage(source, ...crop, -w / 2, -h / 2, w, h)
       ctx.filter = 'none'
-      // Vinheta: escurece as bordas da camada.
-      if (fx?.vignette) {
-        const grad = ctx.createRadialGradient(0, 0, Math.min(w, h) * 0.25, 0, 0, Math.hypot(w, h) / 2)
-        grad.addColorStop(0, 'rgba(0,0,0,0)')
-        grad.addColorStop(1, `rgba(0,0,0,${0.85 * fx.vignette})`)
-        ctx.fillStyle = grad
-        ctx.fillRect(-w / 2, -h / 2, w, h)
-      }
       // Granulado: textura de ruído que muda de posição a cada quadro.
       if (fx?.grain) {
         const pattern = ctx.createPattern(grainPattern(), 'repeat')

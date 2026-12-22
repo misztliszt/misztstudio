@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { AppWindow, Monitor, MonitorPlay, RefreshCw, Settings, Square } from 'lucide-react'
 import type { CaptureSource, ProbeResult } from '../types'
 import { formatTime } from '../format'
+import { createLock } from '../guards'
 import { Segmented, Select, Toggle } from './controls'
 
 type Part = 'video' | 'system' | 'mic'
@@ -12,6 +13,8 @@ interface Props {
   at: number
   onDone: (result: ScreenRecording, at: number) => void
   onClose: () => void
+  /** Há outra gravação em curso (set do DJ): o aviso ao fechar continua ligado quando esta termina. */
+  otherRecording: () => boolean
 }
 
 const STOP_KEY = 'Ctrl+Shift+F9'
@@ -29,7 +32,7 @@ const micError = (err: unknown) => {
 }
 
 /** Grava a tela (ou uma janela), o áudio do sistema e o microfone em arquivos separados, como no OBS. */
-export function ScreenRecordDialog({ at, onDone, onClose }: Props) {
+export function ScreenRecordDialog({ at, onDone, onClose, otherRecording }: Props) {
   const [sources, setSources] = useState<CaptureSource[] | null>(null)
   const [kind, setKind] = useState<'screen' | 'window'>('screen')
   const [source, setSource] = useState<string | null>(null)
@@ -50,6 +53,17 @@ export function ScreenRecordDialog({ at, onDone, onClose }: Props) {
   const recorders = useRef<MediaRecorder[]>([])
   const job = useRef<string | null>(null)
   const stopRef = useRef<() => void>(() => {})
+  const [lock] = useState(createLock)
+  const [preparing, setPreparing] = useState(false)
+  // Fixado ao começar: a entrada na timeline não muda enquanto grava.
+  const startRef = useRef(at)
+  const active = state === 'rec' || state === 'saving'
+  useEffect(() => {
+    if (!active) return
+    window.api.setRecordingActive(true)
+    return () => window.api.setRecordingActive(otherRecording())
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active])
 
   const loadSources = () =>
     window.api.screenSources().then((list) => {
@@ -130,9 +144,31 @@ export function ScreenRecordDialog({ at, onDone, onClose }: Props) {
     [],
   )
 
+  /** Trava contra duplo clique: sem isto nasciam duas capturas. Só libera se a gravação não engrenar ou falhar. */
   const start = async () => {
-    if (!source) return
+    if (!source || !lock.acquire()) return
+    setPreparing(true)
+    let recording = false
+    try {
+      recording = await capture(source)
+    } catch (err) {
+      // Falhou no meio: solta a captura antes de permitir uma nova tentativa.
+      recorders.current.forEach((r) => r.state !== 'inactive' && r.stop())
+      recorders.current = []
+      display.current?.getTracks().forEach((t) => t.stop())
+      display.current = null
+      void window.api.screenHotkey(false)
+      setError('Não foi possível iniciar a gravação: ' + (err instanceof Error ? err.message : String(err)))
+      setState('idle')
+    } finally {
+      if (!recording) lock.release()
+      setPreparing(false)
+    }
+  }
+
+  const capture = async (source: string): Promise<boolean> => {
     setError(null)
+    startRef.current = at
     let stream: MediaStream
     try {
       await window.api.screenSelect(source, systemAudio)
@@ -140,7 +176,7 @@ export function ScreenRecordDialog({ at, onDone, onClose }: Props) {
       stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: rate, max: rate } }, audio: systemAudio })
     } catch (err) {
       setError(`Não foi possível capturar a tela: ${err instanceof Error ? err.message : String(err)}`)
-      return
+      return false
     }
     display.current = stream
     const abort = (id?: string) => {
@@ -148,6 +184,7 @@ export function ScreenRecordDialog({ at, onDone, onClose }: Props) {
       display.current = null
       if (id) void window.api.screenDiscard(id)
       job.current = null
+      return false
     }
     if (!mounted.current) return abort()
     const vMime = videoMime()
@@ -161,7 +198,7 @@ export function ScreenRecordDialog({ at, onDone, onClose }: Props) {
     } catch (err) {
       abort()
       setError(`Não foi possível iniciar a gravação: ${err instanceof Error ? err.message : String(err)}`)
-      return
+      return false
     }
     job.current = id
     if (!mounted.current) return abort(id)
@@ -205,12 +242,14 @@ export function ScreenRecordDialog({ at, onDone, onClose }: Props) {
         await Promise.all(writes)
         const result = await window.api.screenFinish(id)
         job.current = null
-        onDone(result, at)
+        onDone(result, startRef.current)
       } catch (err) {
         setError(String(err instanceof Error ? err.message : err))
         setState('idle')
+        lock.release()
       }
     }
+    return true
   }
 
   const list = (sources ?? []).filter((s) => s.kind === kind)
@@ -225,7 +264,7 @@ export function ScreenRecordDialog({ at, onDone, onClose }: Props) {
           </span>
           <div>
             <h2>Gravar tela</h2>
-            <span className="dim">Vídeo, áudio do sistema e microfone em trilhas separadas · entra em {formatTime(at)}</span>
+            <span className="dim">Vídeo, áudio do sistema e microfone em trilhas separadas · entra em {formatTime(active ? startRef.current : at)}</span>
           </div>
         </div>
 
@@ -313,7 +352,7 @@ export function ScreenRecordDialog({ at, onDone, onClose }: Props) {
               <Square size={14} fill="currentColor" /> Parar
             </button>
           ) : (
-            <button className="btn primary" onClick={() => void start()} disabled={busy || !source}>
+            <button className="btn primary" onClick={() => void start()} disabled={busy || preparing || !source}>
               <MonitorPlay size={15} /> Gravar
             </button>
           )}

@@ -11,10 +11,12 @@ interface Props {
   onPlay: (playing: boolean) => void
   onDone: (result: ProbeResult, at: number) => void
   onClose: () => void
+  /** Há outra gravação em curso (set do DJ): o aviso ao fechar continua ligado quando esta termina. */
+  otherRecording: () => boolean
 }
 
 /** Grava o microfone com contagem regressiva, tocando a timeline junto se desejado. */
-export function RecordDialog({ at, onPlay, onDone, onClose }: Props) {
+export function RecordDialog({ at, onPlay, onDone, onClose, otherRecording }: Props) {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
   const [device, setDevice] = useState('default')
   const [level, setLevel] = useState(0)
@@ -27,6 +29,16 @@ export function RecordDialog({ at, onPlay, onDone, onClose }: Props) {
   const stream = useRef<MediaStream | null>(null)
   const recorder = useRef<MediaRecorder | null>(null)
   const chunks = useRef<Blob[]>([])
+  // O cursor anda junto com a timeline durante a gravação: o ponto de entrada é fixado no começo dela.
+  const [startAt, setStartAt] = useState<number | null>(null)
+  const startRef = useRef(at)
+  const active = state === 'rec' || state === 'saving'
+  useEffect(() => {
+    if (!active) return
+    window.api.setRecordingActive(true)
+    return () => window.api.setRecordingActive(otherRecording())
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active])
 
   // Abre o microfone escolhido e mostra o nível de entrada.
   useEffect(() => {
@@ -105,6 +117,8 @@ export function RecordDialog({ at, onPlay, onDone, onClose }: Props) {
         rec.ondataavailable = (e) => e.data.size && chunks.current.push(e.data)
         rec.start(250)
         recorder.current = rec
+        startRef.current = at
+        setStartAt(at)
         if (withTimeline) onPlay(true)
         setState('rec')
       }
@@ -121,7 +135,7 @@ export function RecordDialog({ at, onPlay, onDone, onClose }: Props) {
       try {
         const blob = new Blob(chunks.current, { type: 'audio/webm' })
         const result = await window.api.saveRecording(await blob.arrayBuffer())
-        onDone(result, at)
+        onDone(result, startRef.current)
       } catch (err) {
         setError(String(err instanceof Error ? err.message : err).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''))
         setState('idle')
@@ -140,7 +154,7 @@ export function RecordDialog({ at, onPlay, onDone, onClose }: Props) {
           </span>
           <div>
             <h2>Gravar áudio</h2>
-            <span className="dim">Começa em {formatTime(at)} na timeline</span>
+            <span className="dim">Começa em {formatTime(startAt ?? at)} na timeline</span>
           </div>
         </div>
         <div className="field column">

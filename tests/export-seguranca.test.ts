@@ -1,11 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createRequire } from 'node:module'
-import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { ExportJob, Project } from '../src/types'
 import { clip, emptyProject, media } from './helpers'
+import { ffmpeg, pixel, rmsDb } from './export-util'
 
 const require = createRequire(import.meta.url)
 const { prepareExport, atempoChain, filterArgs } = require('../electron/export.cjs')
@@ -15,13 +15,8 @@ const FFMPEG: string = require('ffmpeg-static')
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'miszt-seg-'))
 afterAll(() => fs.rmSync(dir, { recursive: true, force: true }))
 
-function ffmpeg(args: string[]) {
-  const r = spawnSync(FFMPEG, ['-y', '-hide_banner', ...args], { encoding: 'utf8', maxBuffer: 1 << 28 })
-  if (r.status !== 0) throw new Error(`ffmpeg saiu com ${r.status}: ${r.stderr.slice(-400)}`)
-}
-
-beforeAll(() => {
-  ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=30:d=3', '-f', 'lavfi', '-i', 'sine=f=440:d=3', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', path.join(dir, 'a.mp4')])
+beforeAll(async () => {
+  await ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=30:d=3', '-f', 'lavfi', '-i', 'sine=f=440:d=3', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', path.join(dir, 'a.mp4')])
 })
 
 function base(): Project {
@@ -61,9 +56,11 @@ describe('projeto com valores estranhos', () => {
     const text = { ...clip({ id: '..\\..\\fora', trackId: p.tracks[0].id, start: 0, duration: 1 }), mediaId: undefined, text: { content: 'oi', font: 'Inter', size: 40, color: '#fff', weight: 700, bg: '', align: 'center', animation: 'none' } }
     const proj = { ...p, clips: [text as never] }
     const work = path.join(dir, 'work-id')
+    const before = fs.readdirSync(dir)
     await prepareExport({ project: proj, textImages: { [text.id]: 'AAAA' }, colorMatrices: {}, options }, path.join(dir, 'i.mp4'), { workDir: work, runFfmpeg: async () => {} })
-    expect(fs.readdirSync(work).some((f) => f.startsWith('text_'))).toBe(true)
-    expect(fs.existsSync(path.join(dir, 'fora.png'))).toBe(false)
+    // O nome vira só letras, números e sublinhado, e nada é criado fora da pasta de trabalho.
+    expect(fs.readdirSync(work)).toEqual(['text_______fora.png'])
+    expect(fs.readdirSync(dir).filter((f) => f !== 'work-id')).toEqual(before)
   })
 })
 
@@ -82,10 +79,13 @@ describe('grafo de filtros grande', () => {
     const clips = Array.from({ length: 45 }, (_, i) => clip({ id: `k${i}`, mediaId: 'a', trackId: p.tracks[0].id, start: i * 0.2, duration: 0.2, in: 0 }))
     const proj = { ...p, clips }
     const out = path.join(dir, 'longo.mp4')
-    const { args } = await prepareExport({ project: proj, textImages: {}, colorMatrices: {}, options }, out, { workDir: path.join(dir, 'work-long'), runFfmpeg: async (a: string[]) => ffmpeg(a) })
+    const { args } = await prepareExport({ project: proj, textImages: {}, colorMatrices: {}, options }, out, { workDir: path.join(dir, 'work-long'), runFfmpeg: async (a: string[]) => await ffmpeg(a) })
     expect(args).toContain('-filter_complex_script')
-    ffmpeg(args)
-    expect(fs.statSync(out).size).toBeGreaterThan(1000)
+    await ffmpeg(args)
+    // 45 clipes de 0,2 s: imagem e som até o último.
+    for (const t of [0.1, 4.5, 8.9]) expect((await pixel(out, t, 160, 90, 320)).some((v) => v > 40), `quadro em ${t} s`).toBe(true)
+    expect(await rmsDb(out, 0.1, 1)).toBeGreaterThan(-35)
+    expect(await rmsDb(out, 8, 8.9)).toBeGreaterThan(-35)
   }, 120000)
 })
 
@@ -128,14 +128,18 @@ describe('caminhos e LUT no filtro', () => {
 
   it('LUT com apóstrofo no nome exporta normalmente (cópia com nome seguro)', async () => {
     const lut = path.join(dir, "Gabriel's LUT.cube")
-    fs.writeFileSync(lut, 'LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n')
+    fs.writeFileSync(lut, 'LUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n' /* inverte as cores */)
     const p = base()
     const proj = { ...p, clips: [{ ...p.clips[0], color: { ...p.clips[0].color, lut: lut } }] }
     const out = path.join(dir, 'lut.mp4')
-    const { args } = await prepareExport({ project: proj, textImages: {}, colorMatrices: {}, options }, out, { workDir: path.join(dir, 'work-lut'), runFfmpeg: async (a: string[]) => ffmpeg(a) })
+    const { args } = await prepareExport({ project: proj, textImages: {}, colorMatrices: {}, options }, out, { workDir: path.join(dir, 'work-lut'), runFfmpeg: async (a: string[]) => await ffmpeg(a) })
     expect(args.join(' ')).not.toContain("Gabriel's")
-    ffmpeg(args)
-    expect(fs.statSync(out).size).toBeGreaterThan(1000)
+    await ffmpeg(args)
+    // Pixels invertidos em relação à origem: prova que a LUT foi mesmo aplicada.
+    for (const [x, y] of [[20, 20], [160, 90], [300, 40]]) {
+      const source = await pixel(path.join(dir, 'a.mp4'), 1, x, y, 320)
+      ;(await pixel(out, 1, x, y, 320)).forEach((v, k) => expect(Math.abs(v - (255 - source[k]))).toBeLessThan(40))
+    }
   }, 60000)
 
   it('LUT que não é .cube é recusada', async () => {

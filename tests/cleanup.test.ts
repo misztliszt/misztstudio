@@ -52,3 +52,13 @@ describe('limpeza de cache', () => {
     expect(() => cleanupCaches({ userData: path.join(root, 'nada'), tmp: path.join(root, 'nada2') })).not.toThrow()
   })
 })
+
+describe('quadros pela metade', () => {
+  it('um .parcial antigo de quadro congelado é removido', () => {
+    const userData = path.join(root, 'u2')
+    const p = path.join(userData, 'frames', 'a.parcial.png')
+    make(p, 3)
+    cleanupCaches({ userData, tmp: path.join(root, 't2') })
+    expect(fs.existsSync(p)).toBe(false)
+  })
+})

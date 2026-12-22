@@ -78,3 +78,31 @@ describe('abrir projeto (.edproj)', () => {
     expect(r.project.clips[0].color).toBeDefined()
   })
 })
+
+describe('URLs das mídias de um .edproj', () => {
+  const comMidia = (extra: object) => parse({ ...base(), media: { a: { ...media('a'), ...extra } } })
+
+  it('url, miniatura e proxy remotos não passam', () => {
+    const m = comMidia({ url: 'https://mal.example/x', thumb: 'https://mal.example/t', proxy: '//mal.example/p' }).project.media.a
+    expect(m.url).toBe('media://local/' + encodeURIComponent('C:/fake/a.mp4'))
+    expect(m.thumb).toBeNull()
+    expect(m.proxy).toBeNull()
+  })
+
+  it('miniatura que tenta escapar do url() do CSS é descartada', () => {
+    expect(comMidia({ thumb: 'media://local/x"), url("https://mal.example/t' }).project.media.a.thumb).toBeNull()
+  })
+
+  it('miniatura e proxy locais de um projeto legítimo são mantidos', () => {
+    const local = 'media://local/' + encodeURIComponent("C:\\Mídias\\it's (1).jpg")
+    const m = comMidia({ thumb: local, proxy: local }).project.media.a
+    expect(m.thumb).toBe(local)
+    expect(m.proxy).toBe(local)
+  })
+
+  it('mídia sem caminho é descartada junto com os clipes dela', () => {
+    const r = comMidia({ path: undefined })
+    expect(r.project.media).toEqual({})
+    expect(r.dropped).toBe(1)
+  })
+})

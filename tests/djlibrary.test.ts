@@ -199,3 +199,25 @@ describe('Engine DJ (SQLite)', () => {
     expect(lib.playlists).toEqual([{ name: 'Aquecimento', trackIds: ['en-1'] }])
   })
 })
+
+describe('rekordbox: caracteres reservados e rede', () => {
+  const xml = (loc: string) => `<DJ_PLAYLISTS><COLLECTION><TRACK TrackID="1" Name="x" Location="${loc}"/></COLLECTION></DJ_PLAYLISTS>`
+  it('decodifica %26, %23 e mantém um % solto', () => {
+    const t = dj.parseRekordbox(xml('file://localhost/C:/M/a%20%26%20%231%2C%2B%20100%.mp3')).tracks[0]
+    expect(t.path).toBe(path.join('C:/M/a & #1,+ 100%.mp3'))
+  })
+  it('não consulta caminho de rede vindo da biblioteca', async () => {
+    const file = path.join(dir, 'unc.xml')
+    fs.writeFileSync(file, xml('file://localhost//servidor/c/a.mp3'))
+    const real = fs.existsSync
+    const seen: string[] = []
+    fs.existsSync = ((p: string) => (seen.push(String(p)), real(p))) as typeof fs.existsSync
+    try {
+      const lib = await dj.loadLibrary('rekordbox', file)
+      expect(lib.tracks[0].exists).toBe(false)
+    } finally {
+      fs.existsSync = real
+    }
+    expect(seen.filter((p) => p.includes('servidor'))).toEqual([])
+  })
+})

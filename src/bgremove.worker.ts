@@ -1,10 +1,17 @@
 /// <reference lib="webworker" />
 // Máscara de pessoa/objeto principal por quadro com o MODNet (transformers.js), no próprio computador.
 import { AutoModel, AutoProcessor, RawImage, env, type PreTrainedModel, type Processor } from '@huggingface/transformers'
+// O runtime do ONNX vai junto com o app (servido por app://) em vez de vir de um CDN.
+import ortMjs from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs?url'
+import ortWasm from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url'
 
 env.allowLocalModels = false
+env.useWasmCache = false // o cache do transformers.js não aceita o esquema app:
+env.backends.onnx.wasm!.wasmPaths = { mjs: new URL(ortMjs, self.location.href).href, wasm: new URL(ortWasm, self.location.href).href }
 
 const MODEL = 'Xenova/modnet'
+// Commit fixo no Hugging Face: o app só baixa arquivos dessa versão.
+const REVISION = 'fa2fa546052fba4c08921230a26cc69a333fca12'
 
 export type BgWorkerIn = { type: 'load' } | { type: 'frame'; index: number; rgb: Uint8Array; width: number; height: number }
 export type BgWorkerOut =
@@ -19,20 +26,28 @@ const post = (m: BgWorkerOut, transfer: Transferable[] = []) => (self as unknown
 let model: PreTrainedModel | null = null
 let processor: Processor | null = null
 
+// Precisa ser consultado antes: depois de uma sessão WebGPU falhar, o transformers.js não consegue mais abrir nenhuma
+// (nem na CPU) no mesmo worker.
+async function hasGpu() {
+  const gpu = (navigator as Navigator & { gpu?: { requestAdapter(): Promise<unknown> } }).gpu
+  return Boolean(await gpu?.requestAdapter().catch(() => null))
+}
+
 async function load() {
   const progress_callback = (p: { status: string; file?: string; progress?: number }) => {
     if (p.status === 'progress' && p.file) post({ type: 'progress', file: p.file, progress: p.progress ?? 0 })
   }
   let device = 'webgpu'
   try {
+    if (!(await hasGpu())) throw new Error('sem GPU')
     post({ type: 'status', text: 'Carregando o modelo de recorte (GPU)…' })
-    model = await AutoModel.from_pretrained(MODEL, { device: 'webgpu', dtype: 'fp32', progress_callback })
+    model = await AutoModel.from_pretrained(MODEL, { revision: REVISION, device: 'webgpu', dtype: 'fp32', progress_callback })
   } catch {
     device = 'wasm'
     post({ type: 'status', text: 'GPU indisponível, usando a CPU (mais lento)…' })
-    model = await AutoModel.from_pretrained(MODEL, { device: 'wasm', dtype: 'fp32', progress_callback })
+    model = await AutoModel.from_pretrained(MODEL, { revision: REVISION, device: 'wasm', dtype: 'fp32', progress_callback })
   }
-  processor = await AutoProcessor.from_pretrained(MODEL)
+  processor = await AutoProcessor.from_pretrained(MODEL, { revision: REVISION })
   post({ type: 'ready', device })
 }
 

@@ -461,6 +461,10 @@ declare global {
       vstScan(): Promise<{ name: string; path: string; vendor: string }[]>
       vstEditor(plugin: string, state?: string | null): Promise<{ state: string; name: string }>
       vstApply(path: string, inPoint: number, duration: number, plugin: string, state?: string | null): Promise<ProbeResult>
+      /** Cancela o processamento em andamento; a promessa original rejeita com "cancelad…". */
+      cancelTask(kind: 'clean' | 'reverse' | 'freeze' | 'vst'): Promise<void>
+      /** Há uma gravação em andamento (o programa pergunta antes de fechar). */
+      setRecordingActive(active: boolean): void
       onVstProgress(cb: (msg: { stage: string; line?: string }) => void): () => void
       saveRecording(data: ArrayBuffer): Promise<ProbeResult>
       screenSources(): Promise<CaptureSource[]>

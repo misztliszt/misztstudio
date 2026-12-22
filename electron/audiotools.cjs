@@ -1,11 +1,18 @@
 // Ferramentas de áudio de estúdio: limpeza de voz (FFmpeg) e plugins VST3 (pedalboard num Python isolado).
 
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const crypto = require('node:crypto')
-const { StemEngine } = require('./stems.cjs')
+const { StemEngine, PY_FLAGS } = require('./stems.cjs')
+const { isLocalPath, assertTimeRange } = require('./security.cjs')
 
 const isWin = process.platform === 'win32'
+
+function assertSource(filePath, inPoint, duration) {
+  if (!isLocalPath(filePath)) throw new Error('Caminho de arquivo inválido')
+  assertTimeRange(inPoint, duration)
+}
 const SCRIPT = path.join(__dirname, 'vst.py').replace('app.asar', 'app.asar.unpacked')
 
 /** Cadeias de limpeza de voz por intensidade (redução de ruído adaptativa + corte de graves). */
@@ -84,6 +91,7 @@ class AudioTools {
   /** Remove ruído de fundo da voz. Devolve o caminho do WAV limpo. */
   /** `level`: 'light' | 'medium' | 'strong' ou ajustes próprios ({ reduction, floor, highpass, deep, declick }). */
   async clean(filePath, inPoint, duration, level) {
+    assertSource(filePath, inPoint, duration)
     fs.mkdirSync(this.out, { recursive: true })
     const stat = fs.statSync(filePath)
     const opts = typeof level === 'string' ? CLEAN[level] || CLEAN.medium : { ...CLEAN.medium, ...level }
@@ -110,9 +118,9 @@ class AudioTools {
     if (!python) throw new Error('Python 3.9 ou mais novo não foi encontrado. Instale em python.org e tente de novo.')
     fs.mkdirSync(this.dir, { recursive: true })
     const log = (stage) => (line) => onProgress({ stage, line })
-    if (!fs.existsSync(this.venvPython)) await this.helper.run(python.exe, ['-m', 'venv', path.join(this.dir, 'venv')], log('Criando ambiente Python'))
-    await this.helper.run(this.venvPython, ['-m', 'pip', 'install', '--disable-pip-version-check', '--progress-bar', 'off', 'pedalboard', 'numpy'], log('Instalando o pedalboard'))
-    await this.helper.run(this.venvPython, ['-c', 'import pedalboard; print(pedalboard.__version__)'], log('Verificando'))
+    if (!fs.existsSync(this.venvPython)) await this.helper.run(python.exe, [...PY_FLAGS, '-m', 'venv', path.join(this.dir, 'venv')], log('Criando ambiente Python'))
+    await this.helper.run(this.venvPython, [...PY_FLAGS, '-m', 'pip', 'install', '--disable-pip-version-check', '--progress-bar', 'off', 'pedalboard', 'numpy'], log('Instalando o pedalboard'))
+    await this.helper.run(this.venvPython, [...PY_FLAGS, '-c', 'import pedalboard; print(pedalboard.__version__)'], log('Verificando'))
     fs.writeFileSync(path.join(this.dir, 'installed.json'), JSON.stringify({ at: Date.now() }))
     return this.status()
   }
@@ -151,7 +159,7 @@ class AudioTools {
     let result = null
     let err = null
     await this.helper
-      .run(this.venvPython, [SCRIPT, ...args], (line, stream) => {
+      .run(this.venvPython, [...PY_FLAGS, SCRIPT, ...args], (line, stream) => {
         if (stream !== 'out' || !line.startsWith('{')) return
         try {
           const msg = JSON.parse(line)
@@ -168,15 +176,33 @@ class AudioTools {
     return result
   }
 
+  /**
+   * O estado do plugin (base64) pode ter megabytes e não cabe na linha de comando do Windows:
+   * vai por um arquivo temporário. `fn` recebe os argumentos.
+   */
+  async withState(state, fn) {
+    if (!state) return fn([])
+    if (typeof state !== 'string' || !/^[A-Za-z0-9+/=\s]+$/.test(state)) throw new Error('Estado do plugin inválido')
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'miszt-vst-'))
+    try {
+      const file = path.join(dir, 'estado.b64')
+      fs.writeFileSync(file, state)
+      return await fn(['--state-file', file])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
   /** Abre a interface do plugin (janela nativa) e devolve o estado ao fechar. */
   editor(pluginPath, state) {
     this.assertPlugin(pluginPath)
-    return this.py(['editor', '--plugin', pluginPath, ...(state ? ['--state', state] : [])])
+    return this.withState(state, (extra) => this.py(['editor', '--plugin', pluginPath, ...extra]))
   }
 
   /** Processa o trecho usado do clipe pelo plugin. Devolve o caminho do WAV. */
   async apply(filePath, inPoint, duration, pluginPath, state) {
     this.assertPlugin(pluginPath)
+    assertSource(filePath, inPoint, duration)
     fs.mkdirSync(this.out, { recursive: true })
     // Mesmo arquivo, trecho, plugin e estado dão o mesmo resultado: reaproveita em vez de gerar outro WAV a cada clique.
     const stat = fs.statSync(filePath)
@@ -186,7 +212,7 @@ class AudioTools {
       const input = path.join(this.out, `vst-in-${id}.wav`)
       await this.extract(filePath, inPoint, duration, input)
       try {
-        await this.py(['process', '--plugin', pluginPath, ...(state ? ['--state', state] : []), '--input', input, '--output', tmp])
+        await this.withState(state, (extra) => this.py(['process', '--plugin', pluginPath, ...extra, '--input', input, '--output', tmp]))
       } finally {
         fs.rmSync(input, { force: true })
       }

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { CAPTION_LANGUAGES, CAPTION_MODELS, toCaptionItems, transcribe, wordsToCaptionItems, type CaptionItem } from '../captions'
 import { TEXT_PRESETS } from '../text'
 import type { Project, TextStyle } from '../types'
@@ -12,8 +12,18 @@ export function CaptionsDialog({ project, total, onDone, onClose }: { project: P
   const [download, setDownload] = useState<Record<string, number>>({})
   const [error, setError] = useState<string | null>(null)
   const busy = status !== null && !error
+  const running = useRef<AbortController | null>(null)
+  useEffect(() => () => running.current?.abort(), [])
+
+  const cancel = () => {
+    running.current?.abort()
+    setStatus(null)
+    setDownload({})
+  }
 
   const start = async () => {
+    const ctl = new AbortController()
+    running.current = ctl
     setError(null)
     setStatus('Preparando…')
     try {
@@ -22,16 +32,19 @@ export function CaptionsDialog({ project, total, onDone, onClose }: { project: P
         model,
         language,
         (m) => {
+          if (ctl.signal.aborted) return
           if (m.type === 'status') setStatus(m.text)
           else if (m.type === 'progress') setDownload((d) => ({ ...d, [m.file]: m.progress }))
         },
         karaoke,
+        ctl.signal,
       )
       const items = karaoke ? wordsToCaptionItems(chunks, total) : toCaptionItems(chunks, total)
       if (!items.length) throw new Error('Nenhuma fala foi reconhecida.')
       const style = TEXT_PRESETS.find((p) => p.name === preset)?.style ?? {}
       onDone(items, karaoke ? { ...style, animation: 'karaoke', highlight: style.highlight ?? '#ffd84d' } : style)
     } catch (err) {
+      if (ctl.signal.aborted) return
       setError(String(err instanceof Error ? err.message : err))
     }
   }
@@ -87,8 +100,8 @@ export function CaptionsDialog({ project, total, onDone, onClose }: { project: P
         )}
         {error && <p className="error">{error}</p>}
         <div className="modal-actions">
-          <button className="btn" onClick={onClose} disabled={busy}>
-            Fechar
+          <button className="btn" onClick={busy ? cancel : onClose}>
+            {busy ? 'Cancelar' : 'Fechar'}
           </button>
           <button className="btn primary" onClick={start} disabled={busy}>
             Gerar legendas

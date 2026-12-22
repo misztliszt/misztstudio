@@ -10,6 +10,29 @@ export interface ParsedProject {
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 
+/** URL do próprio app, sem caracteres que escapem do url("…") do CSS. */
+const localUrl = (v: unknown): string | null => (typeof v === 'string' && /^media:\/\/local\/[^"\\\s]*$/.test(v) ? v : null)
+
+/**
+ * O .edproj pode vir de terceiros: nenhuma URL dele pode apontar para fora do computador.
+ * A URL principal é refeita a partir do caminho; miniatura e proxy só valem se forem locais.
+ */
+function sanitizeMedia(raw: unknown): Project['media'] {
+  if (!isObj(raw)) return {}
+  const out: [string, Project['media'][string]][] = []
+  for (const [id, m] of Object.entries(raw)) {
+    if (!isObj(m) || typeof m.path !== 'string') continue
+    let url: string
+    try {
+      url = 'media://local/' + encodeURIComponent(m.path)
+    } catch {
+      continue // caminho com texto Unicode quebrado
+    }
+    out.push([id, { ...(m as unknown as Project['media'][string]), url, thumb: localUrl(m.thumb), proxy: localUrl(m.proxy) }])
+  }
+  return Object.fromEntries(out)
+}
+
 /**
  * Lê o texto de um arquivo .edproj, confere a estrutura e devolve o projeto já normalizado.
  * Lança um Error com mensagem em português quando o arquivo não serve.
@@ -27,7 +50,7 @@ export function parseProjectJson(json: string): ParsedProject {
   if (!Array.isArray(raw.tracks) || raw.tracks.length === 0) throw new Error('O projeto não tem trilhas.')
   if (!raw.tracks.every((t) => isObj(t) && typeof t.id === 'string' && (t.kind === 'video' || t.kind === 'audio'))) throw new Error('As trilhas do projeto estão inválidas.')
 
-  const media = isObj(raw.media) ? (raw.media as Project['media']) : {}
+  const media = sanitizeMedia(raw.media)
   const trackIds = new Set((raw.tracks as { id: string }[]).map((t) => t.id))
   const clipsIn = Array.isArray(raw.clips) ? (raw.clips as unknown[]) : []
 
@@ -44,7 +67,7 @@ export function parseProjectJson(json: string): ParsedProject {
       finite(c.duration) &&
       c.duration > 0 &&
       // Clipe de mídia precisa de uma mídia que exista no projeto; clipe de texto não.
-      (isObj(c.text) || (typeof c.mediaId === 'string' && c.mediaId in media))
+      (isObj(c.text) || (typeof c.mediaId === 'string' && Object.hasOwn(media, c.mediaId)))
     if (!ok) {
       dropped++
       continue

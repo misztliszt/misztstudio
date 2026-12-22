@@ -11,7 +11,8 @@
 }
 .dj {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  /* A lista de faixas nunca some: em janelas baixas, são os decks que rolam. */
+  grid-template-rows: minmax(0, auto) minmax(200px, 1fr);
   min-height: 0;
   background: var(--line);
   gap: 1px;
@@ -21,6 +22,8 @@
   grid-template-columns: minmax(0, 1fr) 300px minmax(0, 1fr);
   gap: 1px;
   background: var(--line);
+  min-height: 0;
+  overflow-y: auto;
 }
 .deck {
   display: flex;
@@ -363,6 +366,7 @@
 }
 .dj-browser-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   padding: 10px 14px;
@@ -521,4 +525,60 @@
 .clean-preview .btn.active {
   border-color: var(--accent);
   color: var(--accent);
+}
+
+.deck-stems-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+/* Janelas baixas (mínimo de 640px): decks e mixer compactos. */
+@media (max-height: 800px) {
+  .deck {
+    gap: 6px;
+    padding: 8px 12px;
+  }
+  .deck-zoom {
+    height: 52px;
+    flex: none;
+  }
+  .deck-overview {
+    height: 22px;
+    flex: none;
+  }
+  .deck-btn {
+    height: 30px;
+  }
+  .pad {
+    height: 26px;
+  }
+  .deck-stems {
+    min-height: 40px;
+  }
+  .dj-mixer {
+    gap: 6px;
+    padding: 8px;
+  }
+  .dj-strip {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    justify-items: center;
+    gap: 2px;
+    padding: 4px;
+  }
+  .dj-strip-name,
+  .dj-strip .dj-fader-row {
+    grid-column: 1 / -1;
+  }
+  .dj-fader-row,
+  .dj-fader {
+    height: 72px;
+  }
+  .dj-browser-bar {
+    padding: 6px 10px;
+  }
 }

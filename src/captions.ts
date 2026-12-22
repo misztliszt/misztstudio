@@ -86,12 +86,18 @@ export function toCaptionItems(chunks: { text: string; start: number; end: numbe
 }
 
 /** Mixa o áudio da timeline (16 kHz mono) e transcreve num worker. */
-export async function transcribe(project: Project, model: string, language: string, onMessage: (m: CaptionMessage) => void, words = false) {
+export async function transcribe(project: Project, model: string, language: string, onMessage: (m: CaptionMessage) => void, words = false, signal?: AbortSignal) {
+  const canceled = () => new Error('Legendas canceladas')
   onMessage({ type: 'status', text: 'Mixando o áudio da timeline…' })
   const buf = await window.api.mixdown(project, SAMPLE_RATE)
+  if (signal?.aborted) throw canceled()
   const audio = new Float32Array(buf)
   const worker = new Worker(new URL('./captions.worker.ts', import.meta.url), { type: 'module' })
   return new Promise<{ text: string; start: number; end: number | null }[]>((resolve, reject) => {
+    signal?.addEventListener('abort', () => {
+      worker.terminate()
+      reject(canceled())
+    })
     worker.onmessage = (e: MessageEvent<CaptionMessage>) => {
       const m = e.data
       onMessage(m)

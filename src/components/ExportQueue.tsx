@@ -28,8 +28,9 @@ export function ExportQueue() {
         const before = seen.current.get(j.id)
         if (before !== j.state && (j.state === 'done' || j.state === 'error')) {
           if (j.state === 'done')
-            toast.success(j.format === 'mp3' || j.format === 'wav' ? 'Áudio exportado' : 'Vídeo exportado', {
-              detail: j.name,
+            // Concluída com aviso: o destino estava bloqueado e o arquivo foi salvo com outro nome.
+            toast[j.error ? 'warning' : 'success'](j.format === 'mp3' || j.format === 'wav' ? 'Áudio exportado' : 'Vídeo exportado', {
+              detail: j.error ?? j.name,
               duration: 8000,
               action: { label: 'Mostrar na pasta', run: () => void window.api.showInFolder(j.outPath) },
             })

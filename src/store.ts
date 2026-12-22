@@ -180,6 +180,14 @@ interface RetimeRange {
   duration: number
 }
 
+/** Os tempos das palavras são relativos ao início do clipe: se ele muda, andam junto. */
+const shiftWords = (text: Clip['text'], by: number): Clip['text'] => (text?.words ? { ...text, words: text.words.map((w) => ({ ...w, t0: w.t0 - by, t1: w.t1 - by })) } : text)
+
+/** Trecho da mídia (s) que o clipe usa a partir de `in`, considerando a velocidade. */
+export function sourceSpan(c: Pick<Clip, 'duration' | 'speed'>) {
+  return c.duration * (c.speed || 1)
+}
+
 /** Keyframes de uma parte da rampa: os que caem no trecho, mais o valor interpolado nas duas bordas. */
 function retimeKeyframes(c: Clip, r: RetimeRange): Clip['keyframes'] {
   const out: Clip['keyframes'] = {}
@@ -235,6 +243,7 @@ export type Action =
   | { type: 'replaceClipMedia'; clipId: string; media: Media; patch?: Partial<Clip> }
   | { type: 'speedRamp'; clipId: string; factors: number[] }
   | { type: 'split'; time: number; ids: string[] }
+  | { type: 'trimStart'; id: string; /** Segundos de timeline cortados do começo (negativo estende). */ delta: number; /** Clipe como estava no começo do arrasto. */ from?: Clip }
   | { type: 'addTrack'; kind: TrackKind }
   | { type: 'updateTrack'; id: string; patch: Partial<Track> }
   | { type: 'removeTrack'; id: string }
@@ -380,11 +389,14 @@ function reduceCore(p: Project, a: Action): Project {
       const media = { ...p.media }
       const tracks: Track[] = []
       const clips: Clip[] = []
+      // A faixa separada tem o trecho de mídia do clipe: toca na mesma velocidade para ocupar o mesmo tempo.
+      const speed = source.speed || 1
       for (const { label, media: m } of a.items) {
         media[m.id] = m
         const track = makeTrack('audio', label)
         tracks.push(track)
-        clips.push({ ...clipDefaults(), id: uid(), mediaId: m.id, trackId: track.id, start: source.start, in: 0, duration: Math.min(source.duration, m.duration || source.duration) })
+        const duration = m.duration ? Math.min(source.duration, m.duration / speed) : source.duration
+        clips.push({ ...clipDefaults(), id: uid(), mediaId: m.id, trackId: track.id, start: source.start, in: 0, duration, speed })
       }
       const sourceIndex = p.tracks.findIndex((t) => t.id === source.trackId)
       const at = p.tracks[sourceIndex]?.kind === 'audio' ? sourceIndex + 1 : p.tracks.length
@@ -558,13 +570,15 @@ function reduceCore(p: Project, a: Action): Project {
     case 'removeMarker':
       return { ...p, markers: (p.markers ?? []).filter((m) => m.id !== a.id) }
     case 'setSpeed': {
-      // Mantém o mesmo trecho da mídia: a duração na timeline muda na proporção inversa.
+      // Mantém o mesmo trecho da mídia: a duração na timeline muda na proporção inversa
+      // e os clipes seguintes da trilha andam junto (como na rampa de velocidade).
       const clip = p.clips.find((c) => c.id === a.id)
       if (!clip) return p
       const speed = Math.min(4, Math.max(0.25, a.speed))
       const ratio = (clip.speed || 1) / speed
-      const nextStart = Math.min(...p.clips.filter((c) => c.trackId === clip.trackId && c.id !== clip.id && c.start >= clip.start + clip.duration - 1e-6).map((c) => c.start), Infinity)
-      const duration = Math.max(MIN_CLIP, Math.min(clip.duration * ratio, nextStart - clip.start))
+      const duration = Math.max(MIN_CLIP, clip.duration * ratio)
+      const end = clip.start + clip.duration
+      const delta = duration - clip.duration
       const scaled: Clip = {
         ...clip,
         speed,
@@ -572,7 +586,11 @@ function reduceCore(p: Project, a: Action): Project {
         keyframes: mapKeyframes(clip, (keys) => shiftKeys(keys, 0, ratio)),
         volumeKeys: shiftKeys(clip.volumeKeys, 0, ratio),
       }
-      return { ...p, clips: p.clips.map((c) => (c.id === clip.id ? scaled : c)) }
+      const clips = p.clips.map((c) => {
+        if (c.id === clip.id) return scaled
+        return c.trackId === clip.trackId && c.start >= end - 1e-6 ? { ...c, start: Math.max(0, c.start + delta) } : c
+      })
+      return { ...p, clips }
     }
     case 'insertClips': {
       // Cola/duplica: tenta a trilha original; se estiver ocupada, usa outra livre do mesmo tipo.
@@ -605,8 +623,8 @@ function reduceCore(p: Project, a: Action): Project {
         const offset = a.time - c.start
         if (a.ids.includes(c.id) && offset > MIN_CLIP && offset < c.duration - MIN_CLIP) {
           // Cada metade fica só com a transição/fade do seu lado e com os keyframes que lhe cabem.
-          const keysA = c.volumeKeys.filter((k) => k.t <= offset)
-          const keysB = c.volumeKeys.filter((k) => k.t >= offset).map((k) => ({ ...k, t: k.t - offset }))
+          const keysA = retimeVolumeKeys(c.volumeKeys, { lo: 0, hi: offset, toLocal: (k) => k, duration: offset })
+          const keysB = retimeVolumeKeys(c.volumeKeys, { lo: offset, hi: c.duration, toLocal: (k) => k - offset, duration: c.duration - offset })
           clips.push({ ...c, duration: offset, fadeOut: 0, transitionOut: { ...c.transitionOut, type: 'none' }, volumeKeys: keysA })
           clips.push({
             ...c,
@@ -619,14 +637,37 @@ function reduceCore(p: Project, a: Action): Project {
             volumeKeys: keysB,
             // Mantém todos os keyframes (deslocados) para a animação continuar sem salto.
             keyframes: mapKeyframes(c, (keys) => shiftKeys(keys, offset)),
-            // Os tempos das palavras são relativos ao início do clipe: na segunda metade andam junto.
-            text: c.text && c.text.words ? { ...c.text, words: c.text.words.map((w) => ({ ...w, t0: w.t0 - offset, t1: w.t1 - offset })) } : c.text,
+            text: shiftWords(c.text, offset),
           })
         } else {
           clips.push(c)
         }
       }
       return { ...p, clips }
+    }
+    case 'trimStart': {
+      const clip = p.clips.find((c) => c.id === a.id)
+      if (!clip) return p
+      // Sempre a partir do original: recalcular sobre o resultado anterior perderia os pontos já cortados.
+      const from = a.from ?? clip
+      const speed = from.speed || 1
+      const media = from.mediaId ? p.media[from.mediaId] : undefined
+      const free = !media || media.kind === 'image'
+      let delta = free ? a.delta : Math.max(a.delta, -from.in / speed)
+      delta = Math.max(Math.min(delta, from.duration - MIN_CLIP), -from.start)
+      const duration = from.duration - delta
+      const trimmed: Clip = {
+        ...clip,
+        start: from.start + delta,
+        duration,
+        in: free ? 0 : Math.max(0, from.in + delta * speed),
+        keyframes: mapKeyframes(from, (keys) => shiftKeys(keys, delta)),
+        volumeKeys: Math.abs(delta) < 1e-9 ? from.volumeKeys : retimeVolumeKeys(from.volumeKeys, { lo: delta, hi: from.duration, toLocal: (k) => k - delta, duration }),
+        text: shiftWords(from.text, delta),
+      }
+      const magneticMain = p.magnetic && trimmed.trackId === mainTrackId(p)
+      if (!magneticMain && overlaps(p, trimmed.trackId, trimmed.start, trimmed.duration, clip.id)) return p
+      return { ...p, clips: p.clips.map((c) => (c.id === clip.id ? trimmed : c)) }
     }
     case 'addTrack': {
       const track = nextTrack(p, a.kind)
@@ -708,6 +749,8 @@ export function actionLabel(a: Action, p: Project): string {
       return 'Rampa de velocidade'
     case 'split':
       return 'Dividir'
+    case 'trimStart':
+      return 'Aparar clipe'
     case 'addTrack':
       return a.kind === 'video' ? 'Nova trilha de vídeo' : 'Nova trilha de áudio'
     case 'updateTrack': {

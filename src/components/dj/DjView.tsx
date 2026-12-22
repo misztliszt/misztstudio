@@ -11,6 +11,7 @@ import { useFeedback } from '../../ui/feedback'
 import { compatible, shiftCamelot } from './harmonic'
 import { DeckPanel } from './DeckPanel'
 import { Knob } from './Knob'
+import { isStemsCanceled } from './djLogic'
 import { Toggle } from '../controls'
 
 const errorText = (err: unknown) => String(err instanceof Error ? err.message : err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
@@ -48,6 +49,7 @@ export function DjView({ mixer, project, dispatch, library, onLibrary }: Props) 
   const [recResult, setRecResult] = useState<Awaited<ReturnType<DjMixer['stopRecording']>> | null>(null)
   const [recOpts, setRecOpts] = useState({ audio: true, clips: false })
   const [saving, setSaving] = useState(false)
+  const stemsCanceled = useRef(false)
   const meters = useRef<Record<string, HTMLDivElement | null>>({})
   const recTime = useRef<HTMLSpanElement>(null)
   const projectRef = useRef(project)
@@ -56,6 +58,14 @@ export function DjView({ mixer, project, dispatch, library, onLibrary }: Props) 
   useEffect(() => {
     void window.api.djDetect().then(setDetected)
   }, [])
+
+  // Avisa o processo principal enquanto há set gravando ou gravado e ainda não salvo (para não fechar sem perguntar).
+  const unsavedSet = mixer.recording || recResult !== null
+  useEffect(() => {
+    window.api.setRecordingActive(unsavedSet)
+  }, [unsavedSet])
+  // Ao sair da tela, a gravação em andamento continua no mixer; um resultado não salvo se perde com a tela.
+  useEffect(() => () => window.api.setRecordingActive(mixer.recording), [mixer])
 
   // Medidores e relógio da gravação.
   useEffect(() => {
@@ -215,11 +225,14 @@ export function DjView({ mixer, project, dispatch, library, onLibrary }: Props) 
       toast.warning('Instale a separação de faixas primeiro', { detail: 'No editor: clique num clipe de áudio → Áudio → Separar voz e instrumentos. A instalação é feita uma vez.' })
       return
     }
+    stemsCanceled.current = false
     setSeparating((s) => ({ ...s, [deck.id]: 'Preparando…' }))
     const off = window.api.onStemsProgress((p) => setSeparating((s) => ({ ...s, [deck.id]: p.text ?? (p.progress !== undefined ? `Separando… ${Math.round(p.progress * 100)}%` : 'Separando…') })))
     try {
       const stems = await window.api.separateStems({ filePath: m.path, inPoint: 0, duration: m.duration, model: 'htdemucs', twoStems: false })
       const parts = stems.filter((s) => s.probe.ok).map((s) => ({ url: (s.probe as { ok: true; media: Media }).media.url, name: s.name }))
+      // Cancelado quando o processo já tinha terminado: não aplica.
+      if (stemsCanceled.current) throw new Error('Cancelado')
       if (!parts.length) throw new Error('A separação não gerou faixas')
       // O usuário pode ter carregado outra faixa no deck durante a separação (leva minutos): não troca os stems da faixa errada.
       if (deck.track?.media.id !== m.id) {
@@ -236,7 +249,8 @@ export function DjView({ mixer, project, dispatch, library, onLibrary }: Props) 
       if (wasPlaying) deck.play()
       toast.success(`Stems prontos no deck ${deck.id}`, { detail: 'Use os knobs Voz, Bateria, Baixo e Outros.' })
     } catch (err) {
-      toast.error('A separação falhou', { detail: errorText(err) })
+      if (stemsCanceled.current || isStemsCanceled(err)) toast.info('Separação cancelada')
+      else toast.error('A separação falhou', { detail: errorText(err) })
     } finally {
       off()
       setSeparating((s) => {
@@ -245,6 +259,11 @@ export function DjView({ mixer, project, dispatch, library, onLibrary }: Props) 
         return next
       })
     }
+  }
+
+  const cancelSeparate = () => {
+    stemsCanceled.current = true
+    void window.api.cancelStems()
   }
 
   // ---------- Gravação do set ----------
@@ -289,7 +308,7 @@ export function DjView({ mixer, project, dispatch, library, onLibrary }: Props) 
       ))}
       <Knob label="Filtro" value={deck.filter} min={-1} max={1} center={0} bipolar size={40} format={(v) => (Math.abs(v) < 0.02 ? 'desligado' : v < 0 ? 'passa-baixa' : 'passa-alta')} onChange={(v) => (deck.setFilter(v), force((n) => n + 1))} />
       <div className="dj-fader-row">
-        <input className="dj-fader" type="range" min={0} max={1} step={0.005} value={deck.volume} onChange={(e) => (deck.setVolume(Number(e.target.value)), force((n) => n + 1))} />
+        <input className="dj-fader" type="range" aria-label={`Volume do deck ${deck.id}`} min={0} max={1} step={0.005} value={deck.volume} onChange={(e) => (deck.setVolume(Number(e.target.value)), force((n) => n + 1))} />
         <div className="dj-meter">
           <div ref={(el) => (meters.current[deck.id] = el)} />
         </div>
@@ -300,7 +319,7 @@ export function DjView({ mixer, project, dispatch, library, onLibrary }: Props) 
   return (
     <div className="dj">
       <div className="dj-decks">
-        <DeckPanel deck={A} other={B} onSeparate={separate} separating={separating.A ?? null} onDropRow={dropRow} />
+        <DeckPanel deck={A} other={B} onSeparate={separate} separating={separating.A ?? null} stemsBusy={Object.keys(separating).length > 0} onCancelSeparate={cancelSeparate} onDropRow={dropRow} />
         <div className="dj-mixer">
           <div className="dj-strips">
             {strip(A)}
@@ -308,7 +327,7 @@ export function DjView({ mixer, project, dispatch, library, onLibrary }: Props) 
           </div>
           <div className="dj-xf">
             <span>A</span>
-            <input type="range" min={-1} max={1} step={0.01} value={xf} onChange={(e) => (mixer.setCrossfader(Number(e.target.value)), setXf(Number(e.target.value)))} onDoubleClick={() => (mixer.setCrossfader(0), setXf(0))} />
+            <input type="range" aria-label="Crossfader entre os decks A e B" min={-1} max={1} step={0.01} value={xf} onChange={(e) => (mixer.setCrossfader(Number(e.target.value)), setXf(Number(e.target.value)))} onDoubleClick={() => (mixer.setCrossfader(0), setXf(0))} />
             <span>B</span>
           </div>
           <div className="dj-master">
@@ -328,7 +347,7 @@ export function DjView({ mixer, project, dispatch, library, onLibrary }: Props) 
             </button>
           </div>
         </div>
-        <DeckPanel deck={B} other={A} onSeparate={separate} separating={separating.B ?? null} onDropRow={dropRow} />
+        <DeckPanel deck={B} other={A} onSeparate={separate} separating={separating.B ?? null} stemsBusy={Object.keys(separating).length > 0} onCancelSeparate={cancelSeparate} onDropRow={dropRow} />
       </div>
 
       <div className="dj-browser">
@@ -401,10 +420,10 @@ export function DjView({ mixer, project, dispatch, library, onLibrary }: Props) 
                       {analyzing.has(r.id) ? <Loader2 size={13} className="spin" /> : <Wand2 size={13} />}
                     </button>
                   )}
-                  <button className="chip deck-a-chip" onClick={() => void loadRow(A, r)} disabled={r.missing}>
+                  <button className="chip deck-a-chip" aria-label={`Carregar ${r.title} no deck A`} onClick={() => void loadRow(A, r)} disabled={r.missing}>
                     A
                   </button>
-                  <button className="chip deck-b-chip" onClick={() => void loadRow(B, r)} disabled={r.missing}>
+                  <button className="chip deck-b-chip" aria-label={`Carregar ${r.title} no deck B`} onClick={() => void loadRow(B, r)} disabled={r.missing}>
                     B
                   </button>
                 </span>

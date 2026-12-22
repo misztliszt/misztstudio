@@ -11,13 +11,24 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
+      # O ffmpeg-static guarda o download nesta pasta e o reaproveita no npm ci.
+      - uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\ffmpeg-static-nodejs\Cache
+          key: ffmpeg-static-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
       - run: npx vite build
+      # O Electron 45 não baixa o binário no npm ci, e o build usa electronDist = node_modules/electron/dist.
+      - run: npx install-electron
+      - run: npx electron-builder --win --dir --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'

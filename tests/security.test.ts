@@ -115,3 +115,65 @@ describe('plugins VST3', () => {
     expect(() => t.assertPlugin(abs('outro.vst3'))).toThrow()
   })
 })
+
+describe('caminhos de rede (UNC)', () => {
+  const unc = ['\\\\servidor\\c\\a.mp4', '//servidor/c/a.mp4', '\\/servidor/c/a.mp4', '\\\\?\\UNC\\servidor\\c\\a.mp4', '\\??\\UNC\\servidor\\c\\a.mp4']
+  it('são recusados por padrão, inclusive num projeto de terceiros', () => {
+    const a = new MediaAllowlist()
+    for (const p of unc) {
+      expect(isLocalPath(p)).toBe(false)
+      a.addFromProject(JSON.stringify({ media: { m: { path: p, url: 'media://local/' + encodeURIComponent(p) } } }))
+      expect(a.has(p)).toBe(false)
+    }
+  })
+  it('um compartilhamento que o usuário escolheu passa a valer e é lembrado', () => {
+    const { uncTrust } = require('../electron/security.cjs')
+    const file = path.join(require('node:os').tmpdir(), `miszt-unc-${process.pid}.json`)
+    try {
+      uncTrust.load(file)
+      uncTrust.choose('\\\\nas\\musicas\\a.mp3')
+      expect(isLocalPath('\\\\NAS\\Musicas\\outra\\b.mp3')).toBe(true)
+      expect(isLocalPath('//nas/musicas/c.mp3')).toBe(true)
+      expect(isLocalPath('\\\\nas\\outro\\b.mp3')).toBe(false)
+      uncTrust.trust('\\\\.\\pipe\\x')
+      expect(isLocalPath('\\\\.\\pipe\\x')).toBe(false)
+      uncTrust.load(file)
+      expect(isLocalPath('\\\\nas\\musicas\\a.mp3')).toBe(true)
+    } finally {
+      uncTrust.roots.clear()
+      uncTrust.file = null
+      require('node:fs').rmSync(file, { force: true })
+    }
+  })
+})
+
+describe('trecho opcional (detecção de tom)', () => {
+  const { assertOptionalTimeRange } = createRequire(import.meta.url)('../electron/security.cjs')
+  it('sem trecho analisa a faixa inteira (é o que o Modo DJ pede)', () => {
+    expect(() => assertOptionalTimeRange(undefined, undefined)).not.toThrow()
+  })
+  it('com trecho, continua valendo a validação', () => {
+    expect(() => assertOptionalTimeRange(0, 5)).not.toThrow()
+    for (const [a, d] of [[0, 0], [0, undefined], [-1, 5], [0, Infinity], ['0', 5]]) expect(() => assertOptionalTimeRange(a, d)).toThrow(/Trecho inválido/)
+  })
+})
+
+describe('confiança de rede: só a escolha explícita é gravada', () => {
+  it('abrir um projeto vale só na sessão', () => {
+    const { uncTrust } = require('../electron/security.cjs')
+    const file = path.join(require('node:os').tmpdir(), `miszt-unc-s-${process.pid}.json`)
+    try {
+      uncTrust.load(file)
+      uncTrust.trust('\\\\projeto\\c\\a.edproj')
+      uncTrust.choose('\\\\escolhido\\c\\a.mp4')
+      expect(isLocalPath('\\\\projeto\\c\\b.mp4')).toBe(true)
+      uncTrust.load(file)
+      expect(isLocalPath('\\\\projeto\\c\\b.mp4')).toBe(false)
+      expect(isLocalPath('\\\\escolhido\\c\\b.mp4')).toBe(true)
+    } finally {
+      uncTrust.roots.clear()
+      uncTrust.file = null
+      require('node:fs').rmSync(file, { force: true })
+    }
+  })
+})

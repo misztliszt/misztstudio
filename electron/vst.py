@@ -1,8 +1,8 @@
 """Hospeda plugins VST3 com o pedalboard (https://github.com/spotify/pedalboard).
 
 Comandos (saída em JSON no stdout):
-  editor  --plugin P [--state S]          abre a interface do plugin; ao fechar, devolve o estado
-  process --plugin P [--state S] --input IN --output OUT   processa um WAV pelo plugin
+  editor  --plugin P [--state-file F]     abre a interface do plugin; ao fechar, devolve o estado
+  process --plugin P [--state-file F] --input IN --output OUT   processa um WAV pelo plugin
   info    --plugin P                      nome e se é instrumento
 """
 
@@ -29,12 +29,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("command", choices=["editor", "process", "info"])
     ap.add_argument("--plugin", required=True)
-    ap.add_argument("--state", default="")
+    ap.add_argument("--state-file")  # estado em base64 (grande demais para a linha de comando)
     ap.add_argument("--input")
     ap.add_argument("--output")
     args = ap.parse_args()
 
-    plugin = load(args.plugin, args.state)
+    state = ""
+    if args.state_file:
+        with open(args.state_file, encoding="ascii") as f:
+            state = f.read()
+    plugin = load(args.plugin, state)
     if args.command == "info":
         emit(name=plugin.name, instrument=bool(getattr(plugin, "is_instrument", False)))
         return

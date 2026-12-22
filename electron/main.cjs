@@ -4,16 +4,20 @@ const fs = require('node:fs')
 const os = require('node:os')
 const crypto = require('node:crypto')
 const { execFile } = require('node:child_process')
-const { spawn, track, killAll } = require('./procs.cjs')
+const { spawn, track, killAll, runTask, cancelTask, defaultCwd } = require('./procs.cjs')
 const { Readable } = require('node:stream')
 const { prepareExport, buildMixdownArgs } = require('./export.cjs')
 const { StemEngine } = require('./stems.cjs')
 const { Downloader } = require('./downloader.cjs')
 const { AudioTools } = require('./audiotools.cjs')
 const { ExportQueue } = require('./exportqueue.cjs')
-const { writeFileAtomic } = require('./fsutil.cjs')
+const { writeFileAtomic, fileCacheKey } = require('./fsutil.cjs')
+const { displaySize, parseRange } = require('./media-info.cjs')
+const { confirmClose } = require('./closeguard.cjs')
+const { openSink } = require('./screenrec.cjs')
+const { writeAutosave, readAutosave, autosavePaths } = require('./autosave.cjs')
 const { cleanupCaches } = require('./cleanup.cjs')
-const { isLocalPath, MediaAllowlist, isTrustedUrl, corsOrigin, sanitizeSettingsPatch, hasProjectExt, norm } = require('./security.cjs')
+const { isLocalPath, MediaAllowlist, isTrustedUrl, corsOrigin, sanitizeSettingsPatch, hasProjectExt, norm, uncTrust, untrustedShares, projectPaths, assertTimeRange, assertOptionalTimeRange } = require('./security.cjs')
 const { setupUpdater } = require('./updater.cjs')
 const { detectKeyFile } = require('./analysis.cjs')
 const { Library } = require('./library.cjs')
@@ -26,6 +30,50 @@ const isDev = !app.isPackaged && process.argv.includes('--dev')
 const mediaAllowed = new MediaAllowlist()
 // Projetos que o usuário abriu ou salvou nesta sessão (o renderer só pode gravar por cima deles).
 const knownProjects = new Set()
+// Projetos gravados nesta sessão: o conteúdo veio da interface, então reabri-los não libera nada novo.
+const savedProjects = new Set()
+// Arquivos exportados e faixas de bibliotecas de DJ (lidas pelo processo principal).
+const exportOutputs = new Set()
+const djPaths = new Set()
+
+/** Só dá para processar mídia que já está liberada (senão a interface leria qualquer arquivo pelo resultado). */
+function requireMedia(filePath) {
+  if (!mediaAllowed.has(filePath)) throw new Error('Caminho de arquivo inválido ou não liberado')
+}
+/** Mídias e pastas que o próprio usuário escolheu: o compartilhamento de rede delas fica lembrado. */
+const choosePaths = (paths) => paths.forEach((p) => uncTrust.choose(p))
+
+/**
+ * Se `paths` cita compartilhamentos de rede ainda não confiáveis, pergunta antes de qualquer acesso.
+ * Devolve true se o usuário permitiu.
+ */
+async function confirmShares(paths) {
+  const shares = untrustedShares(paths)
+  if (!shares.length) return false
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    buttons: ['Não acessar', 'Acessar'],
+    defaultId: 0,
+    cancelId: 0,
+    title: 'Arquivos na rede',
+    message: 'Há arquivos em pastas de rede. Acessar?',
+    detail: `${shares.slice(0, 12).join('\n')}\n\nAo acessar, o Windows envia a sua identificação de rede ao servidor. Aceite apenas se você o conhece.`,
+  })
+  if (response !== 1) return false
+  shares.forEach((s) => uncTrust.choose(s))
+  return true
+}
+
+/** Abre um .edproj e libera as mídias dele (nada novo se foi a interface que o gravou nesta sessão). */
+async function openProjectFile(filePath) {
+  const json = fs.readFileSync(filePath, 'utf8')
+  knownProjects.add(norm(filePath))
+  if (!savedProjects.has(norm(filePath))) {
+    await confirmShares(projectPaths(json))
+    mediaAllowed.addFromProject(json)
+  }
+  return { filePath, json }
+}
 // Só a nossa interface pode chamar o processo principal.
 const rawHandle = ipcMain.handle.bind(ipcMain)
 ipcMain.handle = (channel, fn) =>
@@ -75,10 +123,13 @@ function handleApp(request) {
   }
 }
 
-/** Projeto passado na linha de comando (duplo clique num .edproj). */
-function projectFromArgs(argv) {
-  return argv.slice(1).find((a) => a.toLowerCase().endsWith('.edproj') && fs.existsSync(a)) || null
+/** Projeto passado na linha de comando (duplo clique num .edproj), sempre com caminho absoluto. */
+function projectFromArgs(argv, cwd) {
+  const found = argv.slice(1).find((a) => a.toLowerCase().endsWith('.edproj') && fs.existsSync(path.resolve(cwd, a)))
+  return found ? path.resolve(cwd, found) : null
 }
+// Resolvido antes de o programa trocar de pasta.
+const launchProject = projectFromArgs(process.argv, process.cwd())
 
 const thumbDir = path.join(os.tmpdir(), 'miszt-studio-thumbs')
 
@@ -104,13 +155,10 @@ function handleMedia(request) {
   const origin = corsOrigin(request.headers.get('origin'), isDev)
   if (origin) headers['Access-Control-Allow-Origin'] = origin
   const range = request.headers.get('range')
-  const match = range && /bytes=(\d*)-(\d*)/.exec(range)
-  if (match) {
-    const start = match[1] ? Number(match[1]) : 0
-    const end = match[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1
-    if (start >= stat.size || start > end) {
-      return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${stat.size}` } })
-    }
+  const part = parseRange(range, stat.size)
+  if (part === 'invalid') return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${stat.size}` } })
+  if (part) {
+    const { start, end } = part
     const stream = fs.createReadStream(filePath, { start, end })
     return new Response(Readable.toWeb(stream), {
       status: 206,
@@ -131,7 +179,7 @@ function mediaUrl(filePath) {
 function run(bin, args) {
   return new Promise((resolve, reject) => {
     track(
-      execFile(bin, args, { maxBuffer: 32 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+      execFile(bin, args, { maxBuffer: 32 * 1024 * 1024, windowsHide: true, cwd: defaultCwd(bin) }, (err, stdout, stderr) => {
         if (err) reject(new Error(stderr || err.message))
         else resolve(stdout)
       }),
@@ -170,8 +218,7 @@ async function probe(filePath) {
     name: path.basename(filePath),
     kind,
     duration: kind === 'image' ? 0 : duration,
-    width: video ? video.width : 0,
-    height: video ? video.height : 0,
+    ...(video ? displaySize(video) : { width: 0, height: 0 }),
     hasAudio: Boolean(audio),
     thumb,
     codec: video ? video.codec_name : undefined,
@@ -274,9 +321,30 @@ let exportQueue = null
 function sendUi(channel, ...args) {
   if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send(channel, ...args)
 }
-// O renderer avisa quando o projeto tem alterações não salvas.
+// O renderer avisa quando o projeto tem alterações não salvas ou uma gravação pendente.
 let projectDirty = false
-let closeConfirmed = false
+let recordingActive = false
+
+const CLOSE_QUESTIONS = {
+  dirty: {
+    buttons: ['Voltar ao projeto', 'Sair sem salvar'],
+    title: 'Alterações não salvas',
+    message: 'O projeto tem alterações que ainda não foram salvas.',
+    detail: 'Volte ao projeto e salve com Ctrl+S, ou saia sem salvar (a cópia de recuperação automática fica disponível na próxima abertura).',
+  },
+  recording: {
+    buttons: ['Voltar à gravação', 'Sair e perder a gravação'],
+    title: 'Gravação não salva',
+    message: 'Há uma gravação em andamento ou ainda não salva.',
+    detail: 'Volte, pare e salve a gravação antes de sair.',
+  },
+  exporting: {
+    buttons: ['Continuar exportando', 'Sair e cancelar'],
+    title: 'Exportação em andamento',
+    message: 'Há exportações em andamento ou na fila.',
+    detail: 'Se sair agora, elas serão canceladas.',
+  },
+}
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -311,37 +379,16 @@ function createWindow() {
     if (/^https:\/\/(creativecommons\.org|www\.jamendo\.com|freesound\.org|ccmixter\.org|wikimedia\.org|commons\.wikimedia\.org|openverse\.org)\//.test(url)) void shell.openExternal(url)
     return { action: 'deny' }
   })
-  // Projeto com alterações não salvas: pergunta antes de fechar (a cópia de recuperação continua no disco).
+  // Alterações, gravação ou exportações pendentes: pergunta antes de fechar, a cada tentativa.
   mainWindow.on('close', (e) => {
-    if (!projectDirty || closeConfirmed) return
-    const choice = dialog.showMessageBoxSync(mainWindow, {
-      type: 'warning',
-      buttons: ['Voltar ao projeto', 'Sair sem salvar'],
-      defaultId: 0,
-      cancelId: 0,
-      title: 'Alterações não salvas',
-      message: 'O projeto tem alterações que ainda não foram salvas.',
-      detail: 'Volte ao projeto e salve com Ctrl+S, ou saia sem salvar (a cópia de recuperação automática fica disponível na próxima abertura).',
-    })
-    if (choice === 0) e.preventDefault()
-    else closeConfirmed = true
+    const exporting = !!(exportQueue && exportQueue.active)
+    const ask = (kind) => dialog.showMessageBoxSync(mainWindow, { type: 'warning', defaultId: 0, cancelId: 0, ...CLOSE_QUESTIONS[kind] }) === 1
+    if (!confirmClose({ dirty: projectDirty, recording: recordingActive, exporting }, ask)) e.preventDefault()
+    else if (exporting) for (const j of exportQueue.list()) exportQueue.cancel(j.id)
   })
-  // Exportações na fila: pergunta antes de fechar.
-  mainWindow.on('close', (e) => {
-    if (e.defaultPrevented) return
-    if (!exportQueue || !exportQueue.active) return
-    const choice = dialog.showMessageBoxSync(mainWindow, {
-      type: 'warning',
-      buttons: ['Continuar exportando', 'Sair e cancelar'],
-      defaultId: 0,
-      cancelId: 0,
-      title: 'Exportação em andamento',
-      message: 'Há exportações em andamento ou na fila.',
-      detail: 'Se sair agora, elas serão canceladas.',
-    })
-    if (choice === 0) e.preventDefault()
-    else for (const j of exportQueue.list()) exportQueue.cancel(j.id)
-  })
+  // Interface recarregada ou derrubada: não há mais gravação em andamento.
+  mainWindow.webContents.on('did-finish-load', () => (recordingActive = false))
+  mainWindow.webContents.on('render-process-gone', () => (recordingActive = false))
   mainWindow.on('closed', () => {
     mainWindow = null
   })
@@ -353,12 +400,18 @@ function createWindow() {
 // (duas instâncias dividiriam a mesma pasta de dados e se atropelariam).
 if (!app.requestSingleInstanceLock()) app.quit()
 else {
-  app.on('second-instance', (_e, argv) => {
+  // Pasta de trabalho segura (só depois do bloqueio de instância, que guarda a pasta original):
+  // nada é procurado nem gravado na pasta de onde o programa foi aberto.
+  const userData = app.getPath('userData')
+  fs.mkdirSync(userData, { recursive: true })
+  process.chdir(userData)
+  app.on('second-instance', (_e, argv, workingDirectory) => {
     if (!mainWindow) return
     if (mainWindow.isMinimized()) mainWindow.restore()
     mainWindow.focus()
-    const file = projectFromArgs(argv)
+    const file = projectFromArgs(argv, workingDirectory)
     if (file) {
+      uncTrust.trust(file)
       knownProjects.add(norm(file))
       sendUi('project:external', file)
     }
@@ -366,6 +419,11 @@ else {
 }
 
 app.whenReady().then(() => {
+  // Compartilhamentos de rede já escolhidos, pastas das preferências e pastas do Windows redirecionadas.
+  uncTrust.load(path.join(app.getPath('userData'), 'unc-confiaveis.json'))
+  const saved = readSettings()
+  const systemDirs = ['userData', 'videos', 'documents'].map((name) => app.getPath(name))
+  for (const p of [...systemDirs, saved.downloadDir, saved.recordDir, saved.exportDir, saved.lastExportDir, launchProject]) uncTrust.trust(p)
   protocol.handle('media', handleMedia)
   protocol.handle('app', handleApp)
 
@@ -378,35 +436,35 @@ app.whenReady().then(() => {
     readRecent().map((r) => ({ ...r, exists: fs.existsSync(r.path) })),
   )
   ipcMain.handle('recent:remove', (_e, filePath) => writeRecent(readRecent().filter((r) => r.path !== filePath)))
-  ipcMain.handle('project:openPath', (_e, filePath) => {
+  ipcMain.handle('project:openPath', async (_e, filePath) => {
     // Só projetos da lista de recentes (ou já abertos nesta sessão), e só arquivos .edproj.
     const known = knownProjects.has(norm(filePath)) || readRecent().some((r) => norm(r.path) === norm(filePath))
     if (!hasProjectExt(filePath) || !known) throw new Error('Este arquivo não é um projeto conhecido')
-    const json = fs.readFileSync(filePath, 'utf8')
-    knownProjects.add(norm(filePath))
-    mediaAllowed.addFromProject(json)
+    uncTrust.trust(filePath)
+    const opened = await openProjectFile(filePath)
     addRecent(filePath)
-    return { filePath, json }
+    return opened
   })
   ipcMain.handle('app:setDirty', (_e, dirty) => {
     projectDirty = dirty === true
   })
+  ipcMain.handle('app:setRecording', (_e, active) => {
+    recordingActive = active === true
+  })
+  ipcMain.handle('task:cancel', (_e, kind) => {
+    if (['clean', 'reverse', 'freeze', 'vst'].includes(kind)) cancelTask(kind)
+  })
   // Quais arquivos de mídia ainda existem (para avisar de mídia movida ou apagada ao abrir um projeto).
-  ipcMain.handle('media:exists', (_e, paths) => (Array.isArray(paths) ? paths.map((p) => typeof p === 'string' && fs.existsSync(p)) : []))
-  ipcMain.handle('shell:show', (_e, filePath) => shell.showItemInFolder(filePath))
+  ipcMain.handle('media:exists', (_e, paths) => (Array.isArray(paths) ? paths.map((p) => isLocalPath(p) && fs.existsSync(p)) : []))
+  ipcMain.handle('shell:show', (_e, filePath) => {
+    if (isLocalPath(filePath) && (mediaAllowed.has(filePath) || exportOutputs.has(norm(filePath)))) shell.showItemInFolder(filePath)
+  })
   // Só abre o site oficial do VB-CABLE (cabo de áudio virtual usado no microfone ao vivo).
   ipcMain.handle('shell:vbcable', () => shell.openExternal('https://vb-audio.com/Cable/'))
   // Abre a tela de privacidade do microfone do Windows (o usuário decide lá).
   ipcMain.handle('shell:micSettings', () => shell.openExternal(process.platform === 'win32' ? 'ms-settings:privacy-microphone' : 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'))
 
-  ipcMain.handle('project:initial', () => {
-    const filePath = projectFromArgs(process.argv)
-    if (!filePath) return null
-    const json = fs.readFileSync(filePath, 'utf8')
-    knownProjects.add(norm(filePath))
-    mediaAllowed.addFromProject(json)
-    return { filePath, json }
-  })
+  ipcMain.handle('project:initial', () => (launchProject ? openProjectFile(launchProject) : null))
 
   ipcMain.handle('media:import', async () => {
     const res = await dialog.showOpenDialog(mainWindow, {
@@ -418,10 +476,16 @@ app.whenReady().then(() => {
       ],
     })
     if (res.canceled) return []
+    choosePaths(res.filePaths)
     return probeMany(res.filePaths)
   })
 
-  ipcMain.handle('media:probe', (_e, paths) => probeMany(Array.isArray(paths) ? paths : []))
+  // Os caminhos vêm do preload (arquivos arrastados pelo usuário), não de texto da interface.
+  ipcMain.handle('media:probe', (_e, paths) => {
+    const list = Array.isArray(paths) ? paths : []
+    choosePaths(list)
+    return probeMany(list)
+  })
 
   ipcMain.handle('project:save', async (_e, { json, filePath }) => {
     if (typeof json !== 'string') throw new Error('Projeto inválido')
@@ -435,8 +499,10 @@ app.whenReady().then(() => {
       })
       if (res.canceled || !res.filePath) return null
       target = hasProjectExt(res.filePath) ? res.filePath : res.filePath + '.edproj'
+      uncTrust.trust(target)
     }
     knownProjects.add(norm(target))
+    savedProjects.add(norm(target))
     writeFileAtomic(target, json, { backup: true })
     addRecent(target)
     return target
@@ -450,15 +516,15 @@ app.whenReady().then(() => {
     })
     if (res.canceled) return null
     const filePath = res.filePaths[0]
-    const json = fs.readFileSync(filePath, 'utf8')
-    knownProjects.add(norm(filePath))
-    mediaAllowed.addFromProject(json)
+    uncTrust.trust(filePath)
+    const opened = await openProjectFile(filePath)
     addRecent(filePath)
-    return { filePath, json }
+    return opened
   })
 
   exportQueue = new ExportQueue(FFMPEG, (jobs) => sendUi('export:jobs', jobs))
   ipcMain.handle('export:start', async (_e, payload) => {
+    mediaAllowed.requireProject(payload && payload.project)
     const format = (payload.options && payload.options.format) || 'mp4'
     const FORMAT_NAMES = { mp4: 'Vídeo MP4', mov: 'Vídeo QuickTime', webm: 'Vídeo WebM', mp3: 'Áudio MP3', wav: 'Áudio WAV' }
     const base = ((payload.options && payload.options.fileName) || 'video').replace(/[\\/:*?"<>|]/g, '_')
@@ -470,6 +536,8 @@ app.whenReady().then(() => {
       filters: [{ name: FORMAT_NAMES[format] || format, extensions: [format] }],
     })
     if (res.canceled || !res.filePath) return null
+    uncTrust.choose(res.filePath)
+    exportOutputs.add(norm(res.filePath))
     // Lembra a última pasta usada (a preferência pode fixar outra).
     writeSettings({ ...readSettings(), lastExportDir: path.dirname(res.filePath) })
     return { id: exportQueue.add(payload, res.filePath), outPath: res.filePath }
@@ -479,20 +547,29 @@ app.whenReady().then(() => {
   ipcMain.handle('export:list', () => exportQueue.list())
 
   ipcMain.handle('media:proxy', (_e, filePath) => {
-    if (!isLocalPath(filePath)) throw new Error('Caminho de arquivo inválido')
+    requireMedia(filePath)
     return makeProxy(filePath)
   })
   ipcMain.handle('audio:key', (_e, filePath, inPoint, duration) => {
-    if (!isLocalPath(filePath)) throw new Error('Caminho de arquivo inválido')
+    requireMedia(filePath)
+    assertOptionalTimeRange(inPoint, duration)
     return detectKeyFile(FFMPEG, filePath, inPoint, duration)
   })
-  ipcMain.handle('media:probePaths', (_e, paths) => probeMany((Array.isArray(paths) ? paths : []).filter((p) => isLocalPath(p) && fs.existsSync(p))))
+  // Só mídias já liberadas ou faixas de uma biblioteca de DJ que o usuário carregou.
+  ipcMain.handle('media:probePaths', (_e, paths) =>
+    probeMany((Array.isArray(paths) ? paths : []).filter((p) => isLocalPath(p) && (mediaAllowed.has(p) || djPaths.has(norm(p))) && fs.existsSync(p))),
+  )
 
   // ---------- Bibliotecas de DJ (rekordbox XML, Traktor NML, Serato, Engine DJ) ----------
   ipcMain.handle('dj:detect', () => detectSources())
   ipcMain.handle('dj:load', async (_e, source, target) => {
+    if (!['rekordbox', 'traktor', 'engine', 'serato'].includes(source)) throw new Error('Fonte desconhecida')
     let file = target
-    if (!file) {
+    if (file) {
+      // Sem diálogo, só o local que o próprio programa detectou.
+      const found = detectSources()[source]
+      if (typeof file !== 'string' || !found || norm(file) !== norm(found)) throw new Error('Caminho de biblioteca inválido')
+    } else {
       const found = detectSources()
       const pickers = {
         rekordbox: { title: 'Escolha o XML exportado pelo rekordbox (Arquivo → Exportar coleção em formato xml)', filters: [{ name: 'Coleção do rekordbox', extensions: ['xml'] }], properties: ['openFile'] },
@@ -503,20 +580,31 @@ app.whenReady().then(() => {
       const res = await dialog.showOpenDialog(mainWindow, pickers[source])
       if (res.canceled || !res.filePaths[0]) return null
       file = res.filePaths[0]
+      uncTrust.choose(file)
     }
-    return loadLibrary(source, file)
+    const lib = await loadLibrary(source, file)
+    // Faixas na rede: só são consultadas se o usuário permitir.
+    if (await confirmShares(lib.tracks.map((t) => t.path))) for (const t of lib.tracks) t.exists = !!t.path && isLocalPath(t.path) && fs.existsSync(t.path)
+    for (const t of lib.tracks) if (t.exists) djPaths.add(norm(t.path))
+    return lib
   })
 
   // ---------- Áudio de estúdio ----------
   const audioTools = new AudioTools(app.getPath('userData'), FFMPEG)
   const sendTools = (msg) => sendUi('vst:progress', msg)
   const probeOne = async (file) => (await probeMany([file]))[0]
-  ipcMain.handle('audio:clean', async (_e, filePath, inPoint, duration, level) => probeOne(await audioTools.clean(filePath, inPoint, duration, level)))
+  ipcMain.handle('audio:clean', (_e, filePath, inPoint, duration, level) => {
+    requireMedia(filePath)
+    return runTask('clean', async () => probeOne(await audioTools.clean(filePath, inPoint, duration, level)))
+  })
   ipcMain.handle('vst:status', () => audioTools.status())
   ipcMain.handle('vst:install', () => audioTools.install(sendTools))
   ipcMain.handle('vst:scan', () => audioTools.scan())
-  ipcMain.handle('vst:editor', (_e, pluginPath, state) => audioTools.editor(pluginPath, state))
-  ipcMain.handle('vst:apply', async (_e, filePath, inPoint, duration, pluginPath, state) => probeOne(await audioTools.apply(filePath, inPoint, duration, pluginPath, state)))
+  ipcMain.handle('vst:editor', (_e, pluginPath, state) => runTask('vst', () => audioTools.editor(pluginPath, state)))
+  ipcMain.handle('vst:apply', (_e, filePath, inPoint, duration, pluginPath, state) => {
+    requireMedia(filePath)
+    return runTask('vst', async () => probeOne(await audioTools.apply(filePath, inPoint, duration, pluginPath, state)))
+  })
 
   /** Salva uma gravação do microfone (WebM/Opus do MediaRecorder) e converte para WAV. */
   ipcMain.handle('record:save', async (_e, data) => {
@@ -575,22 +663,27 @@ app.whenReady().then(() => {
     for (const { key, mime } of parts) {
       if (!['video', 'system', 'mic'].includes(key) || files[key]) throw new Error('Fonte de gravação inválida')
       const raw = path.join(dir, `.${key}.${/mp4/.test(mime) ? 'mp4' : 'webm'}`)
-      files[key] = { raw, mime, stream: fs.createWriteStream(raw) }
+      files[key] = { raw, mime, sink: openSink(raw) }
     }
     screenJobs.set(id, { dir, files })
     return id
   })
   ipcMain.handle('screen:chunk', (_e, id, key, data) => {
-    const f = screenJobs.get(id)?.files[key]
+    const job = screenJobs.get(id)
+    const f = job?.files[key]
     if (!f) return
-    return new Promise((resolve, reject) => f.stream.write(Buffer.from(data), (err) => (err ? reject(err) : resolve())))
+    return f.sink.write(Buffer.from(data)).catch((err) => {
+      throw new Error(`Falha ao gravar no disco (${err.message}). O que já foi gravado está em ${job.dir}`)
+    })
   })
-  const closeJob = (job) => Promise.all(Object.values(job.files).map((f) => new Promise((resolve) => f.stream.end(resolve))))
+  const closeJob = (job) => Promise.all(Object.values(job.files).map((f) => f.sink.close()))
   ipcMain.handle('screen:discard', async (_e, id) => {
     const job = screenJobs.get(id)
     if (!job) return
     screenJobs.delete(id)
     await closeJob(job)
+    // Depois de uma falha de disco, o que já foi gravado não é apagado.
+    if (Object.values(job.files).some((f) => f.sink.error)) return
     fs.rmSync(job.dir, { recursive: true, force: true })
   })
   ipcMain.handle('screen:finish', async (_e, id) => {
@@ -612,7 +705,8 @@ app.whenReady().then(() => {
         target = path.join(job.dir, `${names[key] || key}.wav`)
         await run(FFMPEG, ['-y', '-hide_banner', '-loglevel', 'error', '-i', f.raw, '-ac', '2', '-ar', '48000', '-c:a', 'pcm_s24le', target])
       }
-      fs.rmSync(f.raw, { force: true })
+      // Com falha de disco a conversão pode ter saído curta: o original fica.
+      if (!f.sink.error) fs.rmSync(f.raw, { force: true })
       out[key] = await probeOne(target)
     }
     return { dir: job.dir, ...out }
@@ -621,15 +715,18 @@ app.whenReady().then(() => {
   // ---------- Remoção de fundo (máscaras calculadas pela IA na interface) ----------
   const bgJobs = new Map()
   ipcMain.handle('bg:prepare', async (_e, filePath, inPoint, duration) => {
-    if (!isLocalPath(filePath)) throw new Error('Caminho de arquivo inválido')
-    const info = JSON.parse(await run(FFPROBE, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height,r_frame_rate', '-of', 'json', filePath]))
+    requireMedia(filePath)
+    assertTimeRange(inPoint, duration)
+    const info = JSON.parse(await run(FFPROBE, ['-v', 'error', '-select_streams', 'v:0', '-show_streams', '-of', 'json', filePath]))
     const st = info.streams[0]
+    // O FFmpeg já decodifica girado: o tamanho tem de ser o exibido.
+    const size = displaySize(st)
     const [num, den] = String(st.r_frame_rate || '30/1').split('/').map(Number)
     const fps = Math.min(60, num / (den || 1)) || 30
     // Análise mais leve: 384 px e no máximo 20 quadros/s (a máscara é ampliada e repetida depois).
     const aFps = Math.min(fps, 20)
     const W = 384
-    const H = Math.max(2, Math.round((W * st.height) / st.width / 2) * 2)
+    const H = Math.max(2, Math.round((W * size.height) / size.width / 2) * 2)
     const id = crypto.randomUUID()
     const dir = path.join(app.getPath('userData'), 'bgremove', id)
     fs.mkdirSync(dir, { recursive: true })
@@ -638,7 +735,7 @@ app.whenReady().then(() => {
     const frames = Math.floor(fs.statSync(raw).size / (W * H * 3))
     const masks = path.join(dir, 'masks.gray')
     fs.writeFileSync(masks, Buffer.alloc(0))
-    bgJobs.set(id, { dir, raw, masks, filePath, inPoint, duration, fps, aFps, W, H, srcW: st.width, srcH: st.height })
+    bgJobs.set(id, { dir, raw, masks, filePath, inPoint, duration, fps, aFps, W, H, srcW: size.width, srcH: size.height })
     return { id, url: mediaUrl(raw), width: W, height: H, frames, fps: aFps }
   })
   ipcMain.handle('bg:writeMasks', (_e, id, data) => {
@@ -675,13 +772,24 @@ app.whenReady().then(() => {
   })
 
   /** Quadro parado (PNG) da mídia no instante `time` da fonte. */
-  ipcMain.handle('media:frame', async (_e, filePath, time) => {
-    if (!isLocalPath(filePath)) throw new Error('Caminho de arquivo inválido')
-    const dir = path.join(app.getPath('userData'), 'frames')
-    fs.mkdirSync(dir, { recursive: true })
-    const out = path.join(dir, `${crypto.createHash('sha1').update(`${filePath}|${time.toFixed(3)}`).digest('hex').slice(0, 16)}.png`)
-    if (!fs.existsSync(out)) await run(FFMPEG, ['-y', '-hide_banner', '-loglevel', 'error', '-ss', time.toFixed(3), '-i', filePath, '-frames:v', '1', out])
-    return (await probeMany([out]))[0]
+  ipcMain.handle('media:frame', (_e, filePath, time) => {
+    requireMedia(filePath)
+    if (!Number.isFinite(time) || time < 0) throw new Error('Instante inválido')
+    return runTask('freeze', async () => {
+      const dir = path.join(app.getPath('userData'), 'frames')
+      fs.mkdirSync(dir, { recursive: true })
+      const out = path.join(dir, `${fileCacheKey(filePath, time.toFixed(3))}.png`)
+      if (!fs.existsSync(out)) {
+        const tmp = out.replace(/\.png$/, `.${crypto.randomUUID()}.parcial.png`)
+        try {
+          await run(FFMPEG, ['-y', '-hide_banner', '-loglevel', 'error', '-ss', time.toFixed(3), '-i', filePath, '-frames:v', '1', tmp])
+          fs.renameSync(tmp, out)
+        } finally {
+          fs.rmSync(tmp, { force: true })
+        }
+      }
+      return (await probeMany([out]))[0]
+    })
   })
 
   /**
@@ -689,9 +797,8 @@ app.whenReady().then(() => {
    * (o filtro reverse guarda o bloco inteiro na memória) e junta os blocos em ordem inversa.
    */
   const reverseJobs = new Map()
-  ipcMain.handle('media:reverse', async (_e, filePath, inPoint, duration, hasAudio) => {
-    if (!isLocalPath(filePath)) throw new Error('Caminho de arquivo inválido')
-    const key = crypto.createHash('sha1').update(`${filePath}|${inPoint.toFixed(3)}|${duration.toFixed(3)}`).digest('hex').slice(0, 16)
+  const reverse = async (filePath, inPoint, duration, hasAudio) => {
+    const key = fileCacheKey(filePath, inPoint.toFixed(3), duration.toFixed(3), !!hasAudio)
     const dir = path.join(app.getPath('userData'), 'reversed')
     const out = path.join(dir, `${key}.mp4`)
     // Duas chamadas iguais ao mesmo tempo esperam o mesmo trabalho (a segunda apagaria a pasta de trabalho da primeira).
@@ -727,6 +834,11 @@ app.whenReady().then(() => {
       }
     }
     return (await probeMany([out]))[0]
+  }
+  ipcMain.handle('media:reverse', (_e, filePath, inPoint, duration, hasAudio) => {
+    requireMedia(filePath)
+    assertTimeRange(inPoint, duration)
+    return runTask('reverse', () => reverse(filePath, inPoint, duration, hasAudio))
   })
 
   ipcMain.handle('lut:pick', async () => {
@@ -735,17 +847,18 @@ app.whenReady().then(() => {
       properties: ['openFile'],
       filters: [{ name: 'LUT 3D', extensions: ['cube'] }],
     })
-    return res.canceled ? null : res.filePaths[0]
+    if (res.canceled) return null
+    uncTrust.choose(res.filePaths[0])
+    return res.filePaths[0]
   })
 
   ipcMain.handle('file:readText', (_e, filePath) => {
-    if (path.extname(filePath).toLowerCase() !== '.cube') throw new Error('Somente arquivos .cube')
+    if (!isLocalPath(filePath) || path.extname(filePath).toLowerCase() !== '.cube') throw new Error('Somente arquivos .cube')
     return fs.readFileSync(filePath, 'utf8')
   })
 
-  ipcMain.handle('audio:mixdown', (_e, project, sampleRate) => {
-    const args = buildMixdownArgs(project, sampleRate)
-    return new Promise((resolve, reject) => {
+  const mixdown = (args) =>
+    new Promise((resolve, reject) => {
       const proc = spawn(FFMPEG, args, { windowsHide: true })
       const chunks = []
       let err = ''
@@ -758,13 +871,17 @@ app.whenReady().then(() => {
         resolve(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength))
       })
     })
+  ipcMain.handle('audio:mixdown', async (_e, project, sampleRate) => {
+    mediaAllowed.requireProject(project)
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'miszt-studio-mix-'))
+    try {
+      return await mixdown(buildMixdownArgs(project, sampleRate, workDir))
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true })
+    }
   })
 
-  ipcMain.handle('autosave:write', (_e, json) => {
-    const file = autosavePath()
-    if (json === null) fs.rmSync(file, { force: true })
-    else writeFileAtomic(file, json)
-  })
+  ipcMain.handle('autosave:write', (_e, json) => writeAutosave(autosavePath(), json, mediaAllowed))
 
   const settings = readSettings()
   const downloader = new Downloader(app.getPath('userData'), FFMPEG, settings.downloadDir || path.join(app.getPath('videos'), 'Miszt Studio'))
@@ -776,6 +893,7 @@ app.whenReady().then(() => {
     })
     if (res.canceled || !res.filePaths[0]) return downloader.outDir
     downloader.outDir = res.filePaths[0]
+    uncTrust.choose(downloader.outDir)
     writeSettings({ ...readSettings(), downloadDir: downloader.outDir })
     return downloader.outDir
   })
@@ -796,7 +914,9 @@ app.whenReady().then(() => {
   })
   ipcMain.handle('settings:pickFolder', async (_e, title, current) => {
     const res = await dialog.showOpenDialog(mainWindow, { title, defaultPath: current || downloader.outDir, properties: ['openDirectory', 'createDirectory'] })
-    return res.canceled || !res.filePaths[0] ? null : res.filePaths[0]
+    if (res.canceled || !res.filePaths[0]) return null
+    uncTrust.choose(res.filePaths[0])
+    return res.filePaths[0]
   })
   const updater = setupUpdater(() => mainWindow, readSettings().checkUpdates)
   ipcMain.handle('update:check', () => updater.check(true))
@@ -827,17 +947,15 @@ app.whenReady().then(() => {
   ipcMain.handle('stems:install', (_e, variant) => stems.install(variant, sendStems))
   ipcMain.handle('stems:cancel', () => stems.cancel())
   ipcMain.handle('stems:separate', async (_e, req) => {
+    requireMedia(req?.filePath)
     const result = await stems.separate(req, sendStems)
     const probed = await probeMany(result.map((s) => s.path))
     return result.map((s, i) => ({ name: s.name, probe: probed[i] }))
   })
 
-  ipcMain.handle('autosave:read', () => {
-    const file = autosavePath()
-    if (!fs.existsSync(file)) return null
-    const json = fs.readFileSync(file, 'utf8')
-    mediaAllowed.addFromProject(json)
-    return { json, savedAt: fs.statSync(file).mtimeMs }
+  ipcMain.handle('autosave:read', async () => {
+    await confirmShares(autosavePaths(autosavePath()))
+    return readAutosave(autosavePath(), mediaAllowed)
   })
 
   // Faxina de restos de tarefas interrompidas, sem atrasar a abertura da janela.

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { uid } from '../store'
+import { sourceSpan, uid } from '../store'
 import type { Clip, Media, StemsProgress, StemsStatus } from '../types'
 import { formatTime } from '../format'
 
@@ -19,6 +19,11 @@ const MODES = [
   { id: '6', label: 'Voz, bateria, baixo, guitarra, piano e outros', detail: '6 faixas', model: 'htdemucs_6s', twoStems: false },
   { id: '4hq', label: 'Alta qualidade: voz, bateria, baixo e outros', detail: '4 faixas · ~4× mais lento', model: 'htdemucs_ft', twoStems: false },
 ]
+
+/** O que pedir ao Demucs: o trecho da mídia que o clipe usa (com velocidade, difere da duração na timeline). */
+export function stemsRequest(clip: Clip, media: Media) {
+  return { filePath: media.path, inPoint: clip.in, duration: sourceSpan(clip) }
+}
 
 interface Props {
   clip: Clip
@@ -64,7 +69,7 @@ export function StemsDialog({ clip, media, onDone, onClose }: Props) {
     setBusy('separate')
     setProgress({ stage: 'starting', text: 'Iniciando…' })
     try {
-      const result = await window.api.separateStems({ filePath: media.path, inPoint: clip.in, duration: clip.duration, model: m.model, twoStems: m.twoStems })
+      const result = await window.api.separateStems({ ...stemsRequest(clip, media), model: m.model, twoStems: m.twoStems })
       const items = result.map((r) => {
         if (!r.probe.ok) throw new Error(r.probe.error)
         const label = STEM_LABELS[r.name] ?? r.name
@@ -85,7 +90,7 @@ export function StemsDialog({ clip, media, onDone, onClose }: Props) {
       <div className="modal wide">
         <h2>Separar voz e instrumentos</h2>
         <p className="hint left">
-          <strong>{media.name}</strong> · trecho de {formatTime(clip.in)} a {formatTime(clip.in + clip.duration)} ({formatTime(clip.duration, false)})
+          <strong>{media.name}</strong> · trecho de {formatTime(clip.in)} a {formatTime(clip.in + sourceSpan(clip))} ({formatTime(sourceSpan(clip), false)})
         </p>
 
         {!status && <p>Verificando o motor de separação…</p>}

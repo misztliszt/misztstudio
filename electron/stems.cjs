@@ -5,15 +5,20 @@ const fs = require('node:fs')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const { execFile } = require('node:child_process')
-const { spawn, killTree, lineFeeder } = require('./procs.cjs')
+const { spawn, killTree, lineFeeder, defaultCwd } = require('./procs.cjs')
+const { systemBin, findOnPath } = require('./syspath.cjs')
+const { isLocalPath, assertTimeRange } = require('./security.cjs')
 
 const isWin = process.platform === 'win32'
 const SCRIPT = path.join(__dirname, 'separate.py').replace('app.asar', 'app.asar.unpacked')
+/** Python isolado (-I) não põe a pasta atual no sys.path; como ignora PYTHON*, os ajustes vão por opção. */
+const PY_FLAGS = ['-I', '-X', 'utf8', '-u']
+const MODELS = ['htdemucs', 'htdemucs_6s', 'htdemucs_ft']
 const DEMUCS_DEPS = ['numpy', 'soundfile', 'dora-search', 'einops', 'julius', 'openunmix', 'pyyaml', 'tqdm']
 
 function exec(bin, args, opts = {}) {
   return new Promise((resolve, reject) => {
-    execFile(bin, args, { windowsHide: true, timeout: 20000, ...opts }, (err, stdout, stderr) => {
+    execFile(bin, args, { windowsHide: true, timeout: 20000, cwd: defaultCwd(bin), ...opts }, (err, stdout, stderr) => {
       if (err) reject(new Error(stderr || err.message))
       else resolve(stdout)
     })
@@ -39,9 +44,11 @@ class StemEngine {
 
   async findPython() {
     const candidates = isWin ? [['py', ['-3']], ['python', []], ['python3', []]] : [['python3', []], ['python', []]]
-    for (const [bin, pre] of candidates) {
+    for (const [name, pre] of candidates) {
+      const bin = findOnPath(name)
+      if (!bin) continue
       try {
-        const out = await exec(bin, [...pre, '-c', 'import sys; print("%d.%d" % sys.version_info[:2]); print(sys.executable)'])
+        const out = await exec(bin, [...pre, '-I', '-c', 'import sys; print("%d.%d" % sys.version_info[:2]); print(sys.executable)'])
         const [ver, exe] = out.trim().split(/\r?\n/)
         const [major, minor] = ver.split('.').map(Number)
         if (major === 3 && minor >= 9) return { exe: exe.trim(), version: ver }
@@ -53,8 +60,12 @@ class StemEngine {
   }
 
   async hasNvidia() {
+    // O driver instala em System32; versões antigas, na pasta da NVIDIA.
+    const places = [systemBin('nvidia-smi.exe'), path.join(process.env.ProgramFiles || 'C:\\Program Files', 'NVIDIA Corporation', 'NVSMI', 'nvidia-smi.exe')]
+    const bin = isWin ? places.find((p) => fs.existsSync(p)) : findOnPath('nvidia-smi')
+    if (!bin) return false
     try {
-      await exec('nvidia-smi', ['-L'])
+      await exec(bin, ['-L'])
       return true
     } catch {
       return false
@@ -113,9 +124,9 @@ class StemEngine {
     fs.rmSync(this.marker, { force: true })
     const log = (stage, step) => (line) => onProgress({ stage, step, total: 5, line })
     const venvPy = this.venvPython
-    const pip = (args, stage, step) => this.run(venvPy, ['-m', 'pip', 'install', '--disable-pip-version-check', '--progress-bar', 'off', ...args], log(stage, step))
+    const pip = (args, stage, step) => this.run(venvPy, [...PY_FLAGS, '-m', 'pip', 'install', '--disable-pip-version-check', '--progress-bar', 'off', ...args], log(stage, step))
 
-    if (!fs.existsSync(venvPy)) await this.run(python.exe, ['-m', 'venv', path.join(this.dir, 'venv')], log('Criando ambiente Python', 1))
+    if (!fs.existsSync(venvPy)) await this.run(python.exe, [...PY_FLAGS, '-m', 'venv', path.join(this.dir, 'venv')], log('Criando ambiente Python', 1))
     const index = variant === 'cuda' ? 'https://download.pytorch.org/whl/cu126' : 'https://download.pytorch.org/whl/cpu'
     await pip(['torch', 'torchaudio', '--index-url', index], variant === 'cuda' ? 'Baixando PyTorch para GPU (~2,5 GB)' : 'Baixando PyTorch para CPU', 2)
     await pip(DEMUCS_DEPS, 'Instalando dependências', 3)
@@ -123,7 +134,7 @@ class StemEngine {
     await pip(['--no-deps', 'demucs'], 'Instalando Demucs', 4)
 
     let cuda = 'False'
-    await this.run(venvPy, ['-c', 'import torch, demucs.apply, demucs.pretrained; print(torch.cuda.is_available())'], (line, stream) => {
+    await this.run(venvPy, [...PY_FLAGS, '-c', 'import torch, demucs.apply, demucs.pretrained; print(torch.cuda.is_available())'], (line, stream) => {
       if (stream === 'out') cuda = line.trim()
       log('Verificando instalação', 5)(line)
     })
@@ -138,6 +149,10 @@ class StemEngine {
    */
   async separate({ filePath, inPoint, duration, model, twoStems }, onProgress) {
     this.canceled = false
+    if (!isLocalPath(filePath)) throw new Error('Caminho de arquivo inválido')
+    assertTimeRange(inPoint, duration)
+    if (!MODELS.includes(model)) throw new Error('Modelo de separação inválido')
+    twoStems = twoStems === true
     if (!fs.existsSync(this.marker)) throw new Error('O motor de separação não está instalado')
     const stat = fs.statSync(filePath)
     const key = crypto
@@ -167,7 +182,7 @@ class StemEngine {
     let failure = null
     await this.run(
       this.venvPython,
-      [SCRIPT, '--input', input, '--out', outDir, '--model', model, ...(twoStems ? ['--two-stems'] : [])],
+      [...PY_FLAGS, SCRIPT, '--input', input, '--out', outDir, '--model', model, ...(twoStems ? ['--two-stems'] : [])],
       (line, stream) => {
         if (stream === 'out' && line.startsWith('{')) {
           try {
@@ -200,4 +215,4 @@ class StemEngine {
   }
 }
 
-module.exports = { StemEngine }
+module.exports = { StemEngine, PY_FLAGS }

@@ -51,7 +51,7 @@ function cleanupCaches({ userData, tmp, now = Date.now() }) {
   }
 
   // Arquivos provisórios (.parcial / .part) de qualquer cache, com mais de um dia.
-  for (const dir of [path.join(userData, 'processed-audio'), path.join(userData, 'reversed'), path.join(userData, 'bgremoved'), path.join(tmp, 'miszt-studio-proxies'), path.join(tmp, 'miszt-studio-thumbs')]) {
+  for (const dir of [path.join(userData, 'processed-audio'), path.join(userData, 'reversed'), path.join(userData, 'bgremoved'), path.join(userData, 'frames'), path.join(tmp, 'miszt-studio-proxies'), path.join(tmp, 'miszt-studio-thumbs')]) {
     for (const name of listDir(dir)) {
       if (/\.(parcial|part)(\.|$)/.test(name) && ageOf(path.join(dir, name), now) > DAY) rm(path.join(dir, name))
     }

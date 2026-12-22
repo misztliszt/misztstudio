@@ -13,6 +13,12 @@ contextBridge.exposeInMainWorld('api', {
   openProject: () => ipcRenderer.invoke('project:open'),
   onOpenProject: (cb) => subscribe('project:external', cb),
   setDirty: (dirty) => ipcRenderer.invoke('app:setDirty', dirty),
+  // Há gravação em andamento ou ainda não salva: fechar a janela pede confirmação.
+  setRecordingActive: (active) => {
+    void ipcRenderer.invoke('app:setRecording', active === true)
+  },
+  // 'clean' | 'reverse' | 'freeze' | 'vst': a promessa da tarefa rejeita com "Cancelado".
+  cancelTask: (kind) => ipcRenderer.invoke('task:cancel', kind),
   mediaExists: (paths) => ipcRenderer.invoke('media:exists', paths),
   initialProject: () => ipcRenderer.invoke('project:initial'),
   openProjectPath: (path) => ipcRenderer.invoke('project:openPath', path),

@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { AlertTriangle, CheckCircle2, Info, X, XCircle } from 'lucide-react'
+import { initialDialogButton } from './focus'
 
 /*
  * Avisos (toasts) e diálogos próprios, no lugar de alert/confirm do navegador.
@@ -134,8 +135,13 @@ function Toast({ item, onClose }: { item: ToastItem; onClose: () => void }) {
 
 function Dialog({ state, onClose }: { state: DialogState; onClose: (v: boolean) => void }) {
   const confirmRef = useRef<HTMLButtonElement>(null)
+  const cancelRef = useRef<HTMLButtonElement>(null)
+  // Só quando o diálogo muda: um aviso aparecendo por cima não pode tirar o foco de onde o usuário o deixou.
   useEffect(() => {
-    confirmRef.current?.focus()
+    const target = initialDialogButton(state.kind, state.danger) === 'cancel' ? cancelRef : confirmRef
+    target.current?.focus()
+  }, [state])
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation()
@@ -155,7 +161,7 @@ function Dialog({ state, onClose }: { state: DialogState; onClose: (v: boolean) 
         </div>
         <div className="modal-actions">
           {state.kind === 'confirm' && (
-            <button className="btn" onClick={() => onClose(false)}>
+            <button ref={cancelRef} className="btn" onClick={() => onClose(false)}>
               {state.cancelLabel ?? 'Cancelar'}
             </button>
           )}
