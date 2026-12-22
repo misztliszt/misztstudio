@@ -10,6 +10,8 @@
  * elemento irmão anterior, e marca o menu de contexto.
  */
 
+import { dialogRole } from './focus'
+
 const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
 const visible = (el: HTMLElement) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
@@ -50,7 +52,7 @@ let nextId = 1
 function openDialog(modal: HTMLElement) {
   if (tracked.has(modal)) return
   tracked.set(modal, { opener: document.activeElement instanceof HTMLElement ? document.activeElement : null })
-  modal.setAttribute('role', 'dialog')
+  modal.setAttribute('role', dialogRole(modal.getAttribute('role')))
   modal.setAttribute('aria-modal', 'true')
   const title = modal.querySelector<HTMLElement>('h1, h2, h3')
   if (title) {

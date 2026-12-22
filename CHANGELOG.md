@@ -1,5 +1,42 @@
 # Novidades
 
+## Não lançado
+
+**Mudanças de comportamento**
+- Arquivos em pasta de rede (\\servidor) que você ainda não escolheu pedem confirmação antes de serem acessados (ao abrir um projeto, recuperar a cópia automática ou carregar uma biblioteca de DJ).
+- Mudar a velocidade de um clipe agora empurra os clipes seguintes da mesma trilha, em vez de limitar a duração ao espaço livre.
+- Miniaturas de alguns sites na importação por link podem não aparecer: só as de sites conhecidos são carregadas.
+- Os modelos de legenda e de remoção de fundo serão baixados mais uma vez (agora em versão fixa).
+- Uma cópia de recuperação feita por uma versão anterior pode abrir sem as mídias; importe os arquivos de novo.
+
+**Exportação**
+- Vinheta e ducking saem como na prévia; o compressor ficou próximo da prévia (é uma aproximação).
+- Projetos com muitos clipes ou textos são exportados em lotes, sem estourar o limite de linha de comando do Windows.
+- Granulado não suja mais as áreas transparentes; GIF sai como na prévia (primeiro quadro); vídeos gravados em pé mantêm a proporção.
+- Se o arquivo de destino estiver bloqueado, o vídeo pronto é salvo com "(recuperado)" no nome, em vez de ser perdido.
+
+**Edição**
+- Aparar pela esquerda e dividir mantêm keyframes, rampa de volume e palavras da legenda no lugar certo.
+- Separar voz e instrumentos considera a velocidade do clipe.
+- Limpar voz, inverter, congelar quadro, plugins VST3, separação no Modo DJ e legendas podem ser cancelados; o resultado não é aplicado se o clipe mudou durante o processamento.
+- Remover do projeto uma mídia usada na timeline pede confirmação.
+- Uma imagem relocalizada volta a aparecer na prévia.
+
+**Modo DJ**
+- Os decks deixaram de ficar mudos.
+- Hot cue apagado pode ser desfeito e também se apaga com Delete; Ctrl+S salva o projeto sem sair do Modo DJ.
+- Faixas do rekordbox com caracteres como # e & no caminho são encontradas.
+
+**Proteção do trabalho e interface**
+- Fechar com gravação em andamento ou não salva pede confirmação; abrir ou criar um projeto não descarta mais a cópia de recuperação sem perguntar.
+- Menus de contexto funcionam pelo teclado; em confirmações perigosas o foco começa em Cancelar.
+- Barra de título e Modo DJ se ajustam a janelas pequenas.
+
+**Segurança**
+- O programa só processa e exporta mídias que você importou ou que vieram de um projeto aberto por você.
+- Os componentes de IA vão junto com o app, sem depender de CDN externo.
+- A importação por link ignora arquivos de configuração do yt-dlp.
+
 ## 1.2.1
 
 **Segurança**

@@ -65,9 +65,10 @@ describe('velocidade', () => {
     expect(byId(reduce(withClips(['a', 0, 4]), { type: 'setSpeed', id: 'a', speed: 10 }), 'a').speed).toBe(4)
     expect(byId(reduce(withClips(['a', 0, 4]), { type: 'setSpeed', id: 'a', speed: 0.01 }), 'a').speed).toBe(0.25)
   })
-  it('não invade o clipe seguinte ao desacelerar', () => {
+  it('ao desacelerar empurra o clipe seguinte, sem cortar mídia', () => {
     const p = reduce(withClips(['a', 0, 4], ['b', 5, 2]), { type: 'setSpeed', id: 'a', speed: 0.5 })
-    expect(byId(p, 'a').duration).toBeCloseTo(5)
+    expect(byId(p, 'a').duration).toBeCloseTo(8)
+    expect(byId(p, 'b').start).toBeCloseTo(9)
   })
   it('rampa divide o trecho e preserva a mídia usada', () => {
     const p = reduce(withClips(['a', 0, 4]), { type: 'speedRamp', clipId: 'a', factors: [2, 0.5] })

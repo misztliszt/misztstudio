@@ -3,6 +3,7 @@ import { Eraser, Sparkles } from 'lucide-react'
 import type { BgWorkerIn, BgWorkerOut } from '../bgremove.worker'
 import type { Clip, Media, ProbeResult } from '../types'
 import { formatTime } from '../format'
+import { trackJob } from '../guards'
 
 interface Props {
   clip: Clip
@@ -32,12 +33,13 @@ export function BgRemoveDialog({ clip, media, onDone, onClose }: Props) {
     setStage('running')
     setError(null)
     let canceled = false
-    let jobId: string | null = null
+    let job: ReturnType<typeof trackJob<Awaited<ReturnType<typeof window.api.bgPrepare>>>> | null = null
     const worker = new Worker(new URL('../bgremove.worker.ts', import.meta.url), { type: 'module' })
     cancelRef.current = () => {
       canceled = true
       worker.terminate()
-      if (jobId) void window.api.bgCancel(jobId)
+      // Cancela o job agora ou assim que ele existir (inclusive durante o download do modelo).
+      job?.abandon()
     }
     const pending = new Map<number, (m: Uint8Array) => void>()
     let readyResolve: () => void = () => {}
@@ -59,51 +61,50 @@ export function BgRemoveDialog({ clip, media, onDone, onClose }: Props) {
     worker.onmessageerror = () => fail(new Error('Resposta inválida do recorte'))
     try {
       setText('Preparando os quadros…')
-      const [job] = await Promise.all([window.api.bgPrepare(media.path, clip.in, srcDuration), (worker.postMessage({ type: 'load' } satisfies BgWorkerIn), ready)])
-      jobId = job.id
-      // Cancelou durante a preparação: o job só passou a existir agora, então cancela aqui (apaga os quadros temporários).
-      if (canceled) {
-        void window.api.bgCancel(job.id)
-        return
-      }
-      const frameBytes = job.width * job.height * 3
+      job = trackJob(window.api.bgPrepare(media.path, clip.in, srcDuration), (id) => void window.api.bgCancel(id))
+      worker.postMessage({ type: 'load' } satisfies BgWorkerIn)
+      const [info] = await Promise.all([job.ready, ready])
+      if (canceled) return
+      const frameBytes = info.width * info.height * 3
       const startedAt = performance.now()
       let batch: Uint8Array[] = []
-      for (let i = 0; i < job.frames; i++) {
+      for (let i = 0; i < info.frames; i++) {
         if (canceled) return
-        const res = await fetch(job.url, { headers: { Range: `bytes=${i * frameBytes}-${(i + 1) * frameBytes - 1}` } })
+        const res = await fetch(info.url, { headers: { Range: `bytes=${i * frameBytes}-${(i + 1) * frameBytes - 1}` } })
         if (!res.ok && res.status !== 206) throw new Error('Não foi possível ler os quadros preparados')
         const rgb = new Uint8Array(await res.arrayBuffer())
         if (rgb.length !== frameBytes) throw new Error('Quadro incompleto; tente novamente')
         const mask = await new Promise<Uint8Array>((resolve, reject) => {
           pending.set(i, resolve)
           fail = reject
-          worker.postMessage({ type: 'frame', index: i, rgb, width: job.width, height: job.height } satisfies BgWorkerIn, [rgb.buffer])
+          worker.postMessage({ type: 'frame', index: i, rgb, width: info.width, height: info.height } satisfies BgWorkerIn, [rgb.buffer])
         })
         pending.delete(i)
         batch.push(mask)
-        if (batch.length === BATCH || i === job.frames - 1) {
+        if (batch.length === BATCH || i === info.frames - 1) {
           const joined = new Uint8Array(batch.reduce((s, b) => s + b.length, 0))
           let o = 0
           for (const b of batch) {
             joined.set(b, o)
             o += b.length
           }
-          await window.api.bgWriteMasks(job.id, joined.buffer)
+          await window.api.bgWriteMasks(info.id, joined.buffer)
           batch = []
         }
         const done = i + 1
         const elapsed = (performance.now() - startedAt) / 1000
-        const eta = (elapsed / done) * (job.frames - done)
-        setProgress(done / job.frames)
-        setText(`Recortando quadro ${done} de ${job.frames} · faltam ~${formatTime(eta, false)}`)
+        const eta = (elapsed / done) * (info.frames - done)
+        setProgress(done / info.frames)
+        setText(`Recortando quadro ${done} de ${info.frames} · faltam ~${formatTime(eta, false)}`)
       }
       setText('Gerando o vídeo com transparência…')
       worker.terminate()
-      const result = await window.api.bgFinish(job.id, media.hasAudio && !clip.audioDetached)
+      const result = await window.api.bgFinish(info.id, media.hasAudio && !clip.audioDetached)
+      job.release()
       if (!canceled) onDone(result)
     } catch (err) {
       worker.terminate()
+      job?.abandon()
       if (!canceled) {
         setStage('error')
         setError(String(err instanceof Error ? err.message : err).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''))

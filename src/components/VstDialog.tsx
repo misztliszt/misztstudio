@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Plug, SlidersHorizontal, Sparkles } from 'lucide-react'
 import type { Clip, Media, ProbeResult } from '../types'
+import { isCanceled } from '../guards'
 import { Select } from './controls'
 
 const errorText = (err: unknown) => String(err instanceof Error ? err.message : err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
@@ -36,13 +37,22 @@ export function VstDialog({ clip, media, onDone, onClose }: Props) {
     return window.api.onVstProgress((m) => setLine(`${m.stage}${m.line ? ` · ${m.line}` : ''}`))
   }, [])
 
+  // Cancelado: o que ainda chegar do processo principal é descartado.
+  const canceled = useRef(false)
+  const cancel = () => {
+    canceled.current = true
+    void window.api.cancelTask('vst')
+  }
+  const cancelable = busy === 'apply' || busy === 'editor'
+
   const run = async (kind: NonNullable<typeof busy>, fn: () => Promise<void>) => {
     setBusy(kind)
     setError(null)
+    canceled.current = false
     try {
       await fn()
     } catch (err) {
-      setError(errorText(err))
+      if (!canceled.current && !isCanceled(err)) setError(errorText(err))
     } finally {
       setBusy(null)
     }
@@ -97,7 +107,7 @@ export function VstDialog({ clip, media, onDone, onClose }: Props) {
                   onClick={() =>
                     run('editor', async () => {
                       const r = await window.api.vstEditor(plugin, state)
-                      setState(r.state)
+                      if (!canceled.current) setState(r.state)
                     })
                   }
                 >
@@ -115,8 +125,8 @@ export function VstDialog({ clip, media, onDone, onClose }: Props) {
         {error && <p className="error">{error}</p>}
 
         <div className="modal-actions">
-          <button className="btn" onClick={onClose} disabled={busy === 'apply'}>
-            Fechar
+          <button className="btn" onClick={cancelable ? cancel : onClose}>
+            {cancelable ? 'Cancelar' : 'Fechar'}
           </button>
           {status && !status.installed && status.python && (
             <button className="btn primary" disabled={!!busy} onClick={() => run('install', async () => setStatus(await window.api.vstInstall()))}>
@@ -130,7 +140,7 @@ export function VstDialog({ clip, media, onDone, onClose }: Props) {
               onClick={() =>
                 run('apply', async () => {
                   const r = await window.api.vstApply(media.path, clip.in, clip.duration * (clip.speed || 1), plugin, state)
-                  onDone(r, name)
+                  if (!canceled.current) onDone(r, name)
                 })
               }
             >

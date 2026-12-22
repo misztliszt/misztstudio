@@ -184,15 +184,9 @@ export const Timeline = memo(function Timeline({ project, zoom, selection, selec
         const trackId = lane && lane.dataset.kind === kind ? lane.dataset.track! : clip.trackId
         dispatch({ type: 'updateClip', id: clip.id, patch: { start, trackId } }, true)
       } else if (mode === 'left') {
-        let start = snap(clip.start + dx, pts)
-        let delta = start - clip.start
-        const free = !media || media.kind === 'image'
-        if (!free) delta = Math.max(delta, -clip.in / (clip.speed || 1))
-        delta = Math.min(delta, clip.duration - 0.1)
-        delta = Math.max(delta, -clip.start)
-        start = clip.start + delta
-        const inPoint = free ? 0 : clip.in + delta * (clip.speed || 1)
-        dispatch({ type: 'updateClip', id: clip.id, patch: { start, in: inPoint, duration: clip.duration - delta } }, true)
+        // Os limites (começo da mídia, duração mínima) e o deslocamento de keyframes ficam no reducer.
+        const delta = snap(clip.start + dx, pts) - clip.start
+        dispatch({ type: 'trimStart', id: clip.id, delta, from: clip }, true)
       } else {
         const end = snap(clip.start + clip.duration + dx, pts)
         const max = maxClipDuration(media, clip)

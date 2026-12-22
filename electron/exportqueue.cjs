@@ -84,7 +84,7 @@ class ExportQueue {
     try {
       const { args, total } = await prepareExport(job.payload, partPath, { workDir, runFfmpeg: (a) => this.run(job, a, 0) })
       await this.run(job, args, total)
-      fs.renameSync(partPath, job.outPath)
+      this.publish(job, partPath)
       job.state = 'done'
       job.progress = 1
     } catch (err) {
@@ -101,6 +101,29 @@ class ExportQueue {
       this.busy = false
       this.emit()
       void this.next()
+    }
+  }
+
+  /**
+   * Troca o provisório pelo destino. Se o destino estiver aberto ou bloqueado, o render (que pode ter
+   * levado muito tempo) não é apagado: fica com outro nome, informado no trabalho.
+   */
+  publish(job, partPath) {
+    try {
+      fs.renameSync(partPath, job.outPath)
+    } catch (err) {
+      const wanted = job.outPath
+      const { dir, name, ext } = path.parse(wanted)
+      let saved = path.join(dir, `${name} (recuperado)${ext}`)
+      for (let i = 2; fs.existsSync(saved); i++) saved = path.join(dir, `${name} (recuperado ${i})${ext}`)
+      try {
+        fs.renameSync(partPath, saved)
+      } catch {
+        saved = partPath
+      }
+      job.outPath = saved
+      job.name = path.basename(saved)
+      job.error = `Não foi possível gravar em ${wanted} (${err.code || err.message}). O arquivo exportado foi salvo em ${saved}`
     }
   }
 

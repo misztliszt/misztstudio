@@ -2,12 +2,47 @@
 // e para o "Cancelar" matar também os processos netos (no Windows, kill() só mata o processo direto).
 
 const { spawn: nodeSpawn, spawnSync } = require('node:child_process')
+const { AsyncLocalStorage } = require('node:async_hooks')
+const path = require('node:path')
+const os = require('node:os')
+const { systemBin } = require('./syspath.cjs')
 
 const live = new Set()
 
+// Tarefas canceláveis em andamento: todo processo criado dentro de runTask fica ligado a ela.
+const context = new AsyncLocalStorage()
+const tasks = new Set()
+
+/** Executa `fn` como uma tarefa do tipo `kind`; se for cancelada, rejeita com "Cancelado". */
+async function runTask(kind, fn) {
+  const task = { kind, canceled: false, procs: new Set() }
+  tasks.add(task)
+  try {
+    const result = await context.run(task, fn)
+    if (task.canceled) throw new Error('Cancelado')
+    return result
+  } catch (err) {
+    throw task.canceled ? new Error('Cancelado') : err
+  } finally {
+    tasks.delete(task)
+  }
+}
+
+/** Mata os processos das tarefas daquele tipo (e os que elas ainda tentarem criar). */
+function cancelTask(kind) {
+  for (const task of tasks) {
+    if (task.kind !== kind) continue
+    task.canceled = true
+    for (const proc of task.procs) killTree(proc)
+  }
+}
+
+/** Sem pasta explícita, o processo roda na pasta do próprio executável (nunca na pasta atual do app). */
+const defaultCwd = (bin) => (path.isAbsolute(bin) ? path.dirname(bin) : os.homedir())
+
 /** Igual ao spawn do Node, mas registra o processo até ele terminar. */
 function spawn(bin, args, opts) {
-  const proc = nodeSpawn(bin, args, opts)
+  const proc = nodeSpawn(bin, args, { cwd: defaultCwd(bin), ...opts })
   track(proc)
   return proc
 }
@@ -18,6 +53,12 @@ function track(proc) {
   const done = () => live.delete(proc)
   proc.once('close', done)
   proc.once('error', done)
+  const task = context.getStore()
+  if (task) {
+    task.procs.add(proc)
+    proc.once('close', () => task.procs.delete(proc))
+    if (task.canceled) killTree(proc)
+  }
   return proc
 }
 
@@ -27,8 +68,8 @@ function killTree(proc, { sync = false } = {}) {
   try {
     if (process.platform === 'win32' && proc.pid) {
       const args = ['/pid', String(proc.pid), '/T', '/F']
-      if (sync) spawnSync('taskkill', args, { windowsHide: true })
-      else nodeSpawn('taskkill', args, { windowsHide: true, stdio: 'ignore' }).on('error', () => proc.kill())
+      if (sync) spawnSync(systemBin('taskkill.exe'), args, { windowsHide: true })
+      else nodeSpawn(systemBin('taskkill.exe'), args, { windowsHide: true, stdio: 'ignore' }).on('error', () => proc.kill())
     } else proc.kill('SIGKILL')
   } catch {
     try {
@@ -66,4 +107,4 @@ function lineFeeder(onLine) {
   }
 }
 
-module.exports = { spawn, track, killTree, killAll, lineFeeder, liveCount: () => live.size }
+module.exports = { spawn, track, killTree, killAll, lineFeeder, runTask, cancelTask, defaultCwd, liveCount: () => live.size }

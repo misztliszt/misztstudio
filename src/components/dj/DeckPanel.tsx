@@ -1,24 +1,30 @@
 import { useEffect, useReducer, useRef, useState } from 'react'
-import { Lock, LockOpen, Minus, Pause, Play, Plus, Repeat, RotateCcw, Split } from 'lucide-react'
+import { Loader2, Lock, LockOpen, Minus, Pause, Play, Plus, Repeat, RotateCcw, Split } from 'lucide-react'
 import { CUE_COLORS, LOOP_SIZES, STEM_LABELS, type Deck } from '../../dj'
 import { getPeaks, PEAKS_PER_SECOND } from '../../waveform'
 import { formatTime } from '../../format'
 import { keyName } from '../../music'
 import { compatible, shiftCamelot } from './harmonic'
 import { Knob } from './Knob'
+import { canRestoreHotcue } from './djLogic'
+import { useFeedback } from '../../ui/feedback'
 
 interface Props {
   deck: Deck
   other: Deck
   onSeparate: (deck: Deck) => void
   separating: string | null
+  /** Há uma separação em andamento em qualquer deck (o motor faz uma por vez). */
+  stemsBusy: boolean
+  onCancelSeparate: () => void
   /** Faixa arrastada da lista para o deck. */
   onDropRow: (deck: Deck, rowId: string) => void
 }
 
 const RANGES = [8, 16, 50]
 
-export function DeckPanel({ deck, other, onSeparate, separating, onDropRow }: Props) {
+export function DeckPanel({ deck, other, onSeparate, separating, stemsBusy, onCancelSeparate, onDropRow }: Props) {
+  const { toast } = useFeedback()
   const [over, setOver] = useState(false)
   const [, rerender] = useReducer((n: number) => n + 1, 0)
   const [range, setRange] = useState(8)
@@ -137,6 +143,25 @@ export function DeckPanel({ deck, other, onSeparate, separating, onDropRow }: Pr
     deck.seek(((e.clientX - r.left) / r.width) * deck.duration)
   }
 
+  const removeHotcue = (i: number) => {
+    const cue = deck.hotcues[i]
+    const mediaId = deck.track?.media.id
+    if (!cue || !mediaId) return
+    deck.clearHotcue(i)
+    toast.info(`Hot cue ${i + 1} do deck ${deck.id} apagado`, {
+      duration: 8000,
+      action: {
+        label: 'Desfazer',
+        run: () => {
+          if (!canRestoreHotcue(mediaId, deck.track?.media.id, deck.hotcues[i])) return
+          deck.hotcues[i] = cue
+          deck.onChange?.()
+          deck.onCuesChange?.()
+        },
+      },
+    })
+  }
+
   const pct = (deck.rate - 1) * 100
   const k = track?.key
   const shifted = k ? shiftCamelot(k, deck.pitchShift) : null
@@ -206,7 +231,7 @@ export function DeckPanel({ deck, other, onSeparate, separating, onDropRow }: Pr
       </div>
 
       <div className="deck-tempo">
-        <input type="range" min={-range} max={range} step={0.05} value={Math.max(-range, Math.min(range, pct))} onChange={(e) => deck.setRate(1 + Number(e.target.value) / 100)} />
+        <input type="range" aria-label={`Andamento do deck ${deck.id}`} min={-range} max={range} step={0.05} value={Math.max(-range, Math.min(range, pct))} onChange={(e) => deck.setRate(1 + Number(e.target.value) / 100)} />
         <button className="chip" onClick={() => setRange(RANGES[(RANGES.indexOf(range) + 1) % RANGES.length])} data-tip="Faixa do andamento">
           ±{range}%
         </button>
@@ -224,10 +249,18 @@ export function DeckPanel({ deck, other, onSeparate, separating, onDropRow }: Pr
             onClick={() => deck.hotcue(i)}
             onContextMenu={(e) => {
               e.preventDefault()
-              deck.clearHotcue(i)
+              removeHotcue(i)
+            }}
+            onKeyDown={(e) => {
+              if (!c || (e.key !== 'Delete' && e.key !== 'Backspace')) return
+              e.preventDefault()
+              e.stopPropagation()
+              removeHotcue(i)
             }}
             disabled={!track}
-            title={c ? `${c.name || `Hot cue ${i + 1}`} · ${formatTime(c.time, false)} (botão direito apaga)` : `Marcar hot cue ${i + 1}`}
+            title={c ? `${c.name || `Hot cue ${i + 1}`} · ${formatTime(c.time, false)} (botão direito ou Delete apaga)` : `Marcar hot cue ${i + 1}`}
+            aria-label={c ? `Hot cue ${i + 1}${c.name ? `, ${c.name}` : ''}, em ${formatTime(c.time, false)}. Delete apaga` : `Marcar hot cue ${i + 1}`}
+            aria-keyshortcuts={c ? 'Delete' : undefined}
           >
             {c?.name ? c.name.slice(0, 8) : i + 1}
           </button>
@@ -266,9 +299,18 @@ export function DeckPanel({ deck, other, onSeparate, separating, onDropRow }: Pr
               }}
             />
           ))
+        ) : separating ? (
+          <>
+            <span className="deck-stems-status" role="status">
+              <Loader2 size={14} className="spin" /> {separating}
+            </span>
+            <button className="btn small" onClick={onCancelSeparate}>
+              Cancelar
+            </button>
+          </>
         ) : (
-          <button className="btn small" onClick={() => onSeparate(deck)} disabled={!track || !!separating}>
-            <Split size={14} /> {separating ?? 'Separar stems (voz, bateria, baixo…)'}
+          <button className="btn small" onClick={() => onSeparate(deck)} disabled={!track || stemsBusy} title={stemsBusy ? 'Aguarde a separação do outro deck terminar' : undefined}>
+            <Split size={14} /> Separar stems (voz, bateria, baixo…)
           </button>
         )}
       </div>

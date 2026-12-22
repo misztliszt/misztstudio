@@ -26,6 +26,21 @@ function assertPublicHttps(url) {
   if (u.protocol !== 'https:' || ipLike || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || !host.includes('.')) throw new Error('Endereço de download não permitido')
 }
 
+const MAX_REDIRECTS = 5
+
+/** fetch que confere cada salto: um redirecionamento não pode levar à rede local. */
+async function fetchPublic(url, options, fetchImpl = fetch) {
+  let current = String(url)
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    assertPublicHttps(current)
+    const res = await fetchImpl(current, { ...options, redirect: 'manual' })
+    const location = res.status >= 300 && res.status < 400 && res.headers.get('location')
+    if (!location) return res
+    current = new URL(location, current).href
+  }
+  throw new Error('O endereço de download tem redirecionamentos demais')
+}
+
 class Library {
   constructor(userAgent) {
     this.userAgent = userAgent
@@ -84,7 +99,7 @@ class Library {
     const file = path.join(dir, `${safe} [${id.slice(0, 8)}].${ext}`)
     if (fs.existsSync(file)) return file
     this.abort = new AbortController()
-    const res = await fetch(item.url, { signal: this.abort.signal, redirect: 'follow', headers: { 'User-Agent': this.userAgent } })
+    const res = await fetchPublic(item.url, { signal: this.abort.signal, headers: { 'User-Agent': this.userAgent } })
     if (!res.ok || !res.body) throw new Error(`Não foi possível baixar (HTTP ${res.status})`)
     const total = Number(res.headers.get('content-length')) || 0
     if (total > MAX_BYTES) throw new Error('O arquivo é grande demais para baixar')
@@ -115,4 +130,4 @@ class Library {
   }
 }
 
-module.exports = { Library, assertPublicHttps }
+module.exports = { Library, assertPublicHttps, fetchPublic }

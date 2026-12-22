@@ -633,7 +633,8 @@ button {
   opacity: 0;
   transition: opacity 0.15s;
 }
-.media-card:hover .media-proxy.action {
+.media-card:hover .media-proxy.action,
+.media-card:focus-within .media-proxy.action {
   opacity: 1;
 }
 .mini-progress {
@@ -658,7 +659,8 @@ button {
   transform: translateY(-2px);
   transition: opacity 0.15s, transform 0.15s var(--ease);
 }
-.media-card:hover .media-actions {
+.media-card:hover .media-actions,
+.media-card:focus-within .media-actions {
   opacity: 1;
   transform: none;
 }
@@ -1612,7 +1614,8 @@ button.track-name:hover {
 .track-remove {
   opacity: 0;
 }
-.tl-head:hover .track-remove {
+.tl-head:hover .track-remove,
+.tl-head:focus-within .track-remove {
   opacity: 1;
 }
 .track-controls {
@@ -2523,7 +2526,8 @@ button.track-name:hover {
   margin-right: 8px;
   opacity: 0;
 }
-.recent-list li:hover .recent-remove {
+.recent-list li:hover .recent-remove,
+.recent-list li:focus-within .recent-remove {
   opacity: 1;
 }
 
@@ -2595,6 +2599,7 @@ button.track-name:hover {
   color: var(--text);
 }
 .menu-item:hover:not(:disabled),
+.menu-item:focus:not(:disabled),
 .menu-item.open {
   background: var(--accent-soft);
 }
@@ -4271,4 +4276,71 @@ button.track-name:hover {
 }
 .export-credits span {
   flex: 1;
+}
+
+/* ---------- Barra de título em janelas estreitas (mínimo de 1000px) ---------- */
+@media (max-width: 1440px) {
+  .titlebar .icon-button.with-label {
+    position: relative;
+    padding: 0 6px;
+  }
+  .titlebar .icon-button.with-label span {
+    display: none;
+  }
+  /* Sem o rótulo, o nome aparece como dica (o aria-label continua no botão). */
+  .titlebar .icon-button.with-label:is(:hover, :focus-visible)::after {
+    content: attr(aria-label);
+    position: absolute;
+    z-index: 50;
+    left: 50%;
+    top: calc(100% + 8px);
+    transform: translateX(-50%);
+    padding: 5px 9px;
+    border-radius: 6px;
+    background: #2a2e39;
+    color: var(--text);
+    border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow-2);
+    font-size: 11.5px;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+}
+@media (max-width: 1180px) {
+  .titlebar {
+    gap: 2px;
+    padding: 0 4px 0 8px;
+  }
+  .titlebar .brand {
+    gap: 6px;
+    margin-right: 0;
+  }
+  .titlebar .project-name {
+    max-width: 90px;
+  }
+  .titlebar .tool-group {
+    gap: 1px;
+    padding: 0 4px;
+  }
+  .titlebar .icon-button {
+    min-width: 28px;
+    padding: 0 4px;
+  }
+  .titlebar .mode-switch {
+    margin-left: 0;
+  }
+  .titlebar .mode-switch button {
+    padding: 0 6px;
+  }
+  .titlebar .mode-switch svg {
+    display: none;
+  }
+  .titlebar .export-btn {
+    padding: 0 10px;
+  }
+  /* Só o ponto vermelho; o nome continua disponível para leitores de tela e na dica. */
+  .titlebar .live-pill {
+    font-size: 0;
+    gap: 0;
+  }
 }

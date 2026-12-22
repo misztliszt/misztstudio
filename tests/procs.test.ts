@@ -59,3 +59,45 @@ describe('processos filhos', () => {
     expect(liveCount()).toBe(0)
   }, 20000)
 })
+
+describe('pasta de trabalho e cancelamento por tarefa', () => {
+  const { runTask, cancelTask } = require('../electron/procs.cjs')
+
+  it('sem cwd explícito, o processo roda na pasta do executável', async () => {
+    const p = spawn(process.execPath, ['-e', 'process.stdout.write(process.cwd())'], { windowsHide: true })
+    let out = ''
+    p.stdout.on('data', (d: Buffer) => (out += d))
+    await new Promise((r) => p.on('close', r))
+    expect(out.toLowerCase()).toBe(require('node:path').dirname(process.execPath).toLowerCase())
+  })
+
+  const sleeper = () =>
+    new Promise<void>((resolve, reject) => {
+      const p = spawn(process.execPath, ['-e', 'setTimeout(()=>{},60000)'], { windowsHide: true })
+      p.on('close', (code: number) => (code === 0 ? resolve() : reject(new Error('morreu'))))
+    })
+
+  it('cancelTask mata só os processos daquele tipo e a promessa rejeita como cancelada', async () => {
+    const clean = runTask('clean', sleeper)
+    const vst = runTask('vst', sleeper)
+    const cleanDone = expect(clean).rejects.toThrow(/Cancelad/)
+    await sleep(200)
+    await cancelTask('clean')
+    await cleanDone
+    expect(liveCount()).toBe(1)
+    const vstDone = expect(vst).rejects.toThrow(/Cancelad/)
+    await cancelTask('vst')
+    await vstDone
+  }, 20000)
+
+  it('o passo seguinte de uma tarefa cancelada não continua', async () => {
+    const job = runTask('reverse', async () => {
+      await sleeper().catch(() => {})
+      await sleeper()
+    })
+    const done = expect(job).rejects.toThrow(/Cancelad/)
+    await sleep(200)
+    await cancelTask('reverse')
+    await done
+  }, 20000)
+})

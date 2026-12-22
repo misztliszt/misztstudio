@@ -11,6 +11,7 @@ const os = require('node:os')
 const path = require('node:path')
 const zlib = require('node:zlib')
 const { camelot } = require('../src/dsp/key-core.js')
+const { isLocalPath } = require('./security.cjs')
 
 // ---------- Tons ----------
 
@@ -84,11 +85,14 @@ const num = (v) => {
 function rekordboxPath(location) {
   if (!location) return null
   let p = location.replace(/^file:\/\/localhost\//i, '').replace(/^file:\/\/\//i, '')
-  try {
-    p = decodeURI(p)
-  } catch {
-    // mantém como está
-  }
+  // Cada sequência %XX (inclusive %23 e %26, que o decodeURI mantém); um "%" solto fica como está.
+  p = p.replace(/(%[0-9a-f]{2})+/gi, (seq) => {
+    try {
+      return decodeURIComponent(seq)
+    } catch {
+      return seq
+    }
+  })
   if (/^[A-Za-z]:/.test(p)) return p.replace(/\//g, path.sep)
   return '/' + p
 }
@@ -471,7 +475,8 @@ async function loadLibrary(source, target) {
   else if (source === 'engine') lib = await parseEngine(target)
   else throw new Error(`Fonte desconhecida: ${source}`)
   for (const t of lib.tracks) {
-    t.exists = !!t.path && fs.existsSync(t.path)
+    // Caminho de rede não escolhido pelo usuário nem é consultado.
+    t.exists = !!t.path && isLocalPath(t.path) && fs.existsSync(t.path)
     t.cues.sort((a, b) => (a.num ?? 99) - (b.num ?? 99) || a.time - b.time)
   }
   return { source, file: target, ...lib }

@@ -129,6 +129,8 @@ export class Deck {
     this.stems = []
     for (const p of parts) {
       const el = new Audio()
+      // media:// é outra origem: sem CORS o Web Audio recebe só zeros (deck mudo).
+      el.crossOrigin = 'anonymous'
       el.src = p.url
       el.preload = 'auto'
       el.preservesPitch = this.keylock

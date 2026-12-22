@@ -40,9 +40,11 @@ import {
   Radio,
   Disc3,
   Film,
+  Loader2,
 } from 'lucide-react'
 import type { Clip } from './types'
 import { parseProjectJson } from './projectFile'
+import { clipChanged, controlOwnsKey, isCanceled, mediaRemovalWarning, startupPlan } from './guards'
 import { defaultTransform } from './anim'
 import { clock } from './clock'
 import { ExportDialog } from './components/ExportDialog'
@@ -89,9 +91,14 @@ const needsProxy = (m: Media, mode: AppSettings['proxyMode'] = 'auto') =>
   m.kind === 'video' && !m.proxy && mode !== 'never' && (mode === 'always' || (m.codec && !PLAYABLE.has(m.codec)) || m.width * m.height > 1920 * 1080 * 1.1)
 const errorText = (err: unknown) => String(err instanceof Error ? err.message : err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
 
+type Task = { kind: 'clean' | 'reverse' | 'freeze'; label: string; canceled: boolean }
+
 export function App() {
   const { project, history, dispatch, undo, redo, checkpoint, jump, canUndo, canRedo } = useProject()
   const { toast, confirm } = useFeedback()
+  // Última versão do projeto, para quem termina depois de uma espera.
+  const projectRef = useRef(project)
+  projectRef.current = project
   const [screen, setScreen] = useState<'loading' | 'welcome' | 'editor' | 'dj'>('loading')
   const [showIntro, setShowIntro] = useState(true)
   const [recovery, setRecovery] = useState<{ json: string; savedAt: number } | null>(null)
@@ -339,6 +346,49 @@ export function App() {
     [selection, dispatch],
   )
 
+  // ---------- Processamentos longos ----------
+  // Um por vez: com indicador na tela, Cancelar, e sem aplicar o resultado num clipe que mudou nesse meio-tempo.
+  const taskRef = useRef<Task | null>(null)
+  const [task, setTask] = useState<Task | null>(null)
+
+  const runTask = useCallback(
+    async (kind: Task['kind'], label: string, clip: Clip, errorTitle: string, work: () => Promise<ProbeResult>, apply: (r: ProbeResult & { ok: true }, now: Clip) => void) => {
+      if (taskRef.current) {
+        toast.info('Aguarde o processamento atual terminar', { detail: taskRef.current.label })
+        return
+      }
+      const current: Task = { kind, label, canceled: false }
+      taskRef.current = current
+      setTask(current)
+      try {
+        const r = await work()
+        if (current.canceled) throw new Error('Tarefa cancelada')
+        if (!r.ok) throw new Error(r.error)
+        const now = projectRef.current.clips.find((c) => c.id === clip.id)
+        if (!now || clipChanged(clip, now)) {
+          toast.warning('O clipe mudou durante o processamento', { detail: 'O resultado não foi aplicado. Faça de novo no clipe atual.', duration: 9000 })
+          return
+        }
+        apply(r, now)
+      } catch (err) {
+        if (current.canceled || isCanceled(err)) toast.info('Processamento cancelado')
+        else toast.error(errorTitle, { detail: errorText(err) })
+      } finally {
+        taskRef.current = null
+        setTask(null)
+      }
+    },
+    [toast],
+  )
+
+  const cancelTask = () => {
+    const current = taskRef.current
+    if (!current || current.canceled) return
+    current.canceled = true
+    setTask({ ...current })
+    void window.api.cancelTask(current.kind).catch(() => undefined)
+  }
+
   const freezeFrame = useCallback(
     async (clip: Clip) => {
       const media = clip.mediaId ? project.media[clip.mediaId] : undefined
@@ -349,36 +399,25 @@ export function App() {
         return
       }
       const src = clip.in + (at - clip.start) * (clip.speed || 1)
-      const r = await window.api.extractFrame(media.path, src)
-      if (!r.ok) {
-        toast.error('Não foi possível congelar o quadro', { detail: r.error })
-        return
-      }
-      dispatch({ type: 'freezeFrame', clipId: clip.id, at, media: { ...r.media, id: uid(), name: `Quadro de ${media.name}` }, duration: 2 })
-      toast.success('Quadro congelado', { detail: '2 s de imagem parada inseridos no cursor.' })
+      await runTask('freeze', 'Congelando o quadro…', clip, 'Não foi possível congelar o quadro', () => window.api.extractFrame(media.path, src), (r, now) => {
+        // O clipe pode ter sido movido: o quadro continua no mesmo ponto dele.
+        dispatch({ type: 'freezeFrame', clipId: clip.id, at: now.start + (at - clip.start), media: { ...r.media, id: uid(), name: `Quadro de ${media.name}` }, duration: 2 })
+        toast.success('Quadro congelado', { detail: '2 s de imagem parada inseridos no cursor.' })
+      })
     },
-    [project.media, dispatch, toast],
+    [project.media, runTask, dispatch, toast],
   )
 
-  const [reversing, setReversing] = useState<string | null>(null)
   const reverseClip = useCallback(
     async (clip: Clip) => {
       const media = clip.mediaId ? project.media[clip.mediaId] : undefined
-      if (!media || media.kind !== 'video' || reversing) return
-      setReversing(clip.id)
-      toast.info('Invertendo o clipe…', { detail: 'Pode levar alguns segundos em clipes longos.', duration: 3000 })
-      try {
-        const r = await window.api.reverseMedia(media.path, clip.in, clip.duration * (clip.speed || 1), media.hasAudio)
-        if (!r.ok) throw new Error(r.error)
+      if (!media || media.kind !== 'video') return
+      await runTask('reverse', 'Invertendo o clipe…', clip, 'Não foi possível inverter', () => window.api.reverseMedia(media.path, clip.in, clip.duration * (clip.speed || 1), media.hasAudio), (r) => {
         dispatch({ type: 'replaceClipMedia', clipId: clip.id, media: { ...r.media, id: uid(), name: `${media.name} (reverso)` } })
         toast.success('Clipe invertido')
-      } catch (err) {
-        toast.error('Não foi possível inverter', { detail: errorText(err) })
-      } finally {
-        setReversing(null)
-      }
+      })
     },
-    [project.media, reversing, dispatch, toast],
+    [project.media, runTask, dispatch, toast],
   )
 
   // ---------- Áudio de estúdio ----------
@@ -389,7 +428,7 @@ export function App() {
   /** Usa um áudio processado do trecho do clipe: em vídeo, separa o áudio; em áudio, troca a mídia. */
   const applyProcessedAudio = useCallback(
     (clip: Clip, r: ProbeResult, suffix: string) => {
-      const media = clip.mediaId ? project.media[clip.mediaId] : undefined
+      const media = clip.mediaId ? projectRef.current.media[clip.mediaId] : undefined
       if (!media || !r.ok) {
         toast.error('Não foi possível processar o áudio', { detail: r.ok ? undefined : r.error })
         return false
@@ -399,22 +438,18 @@ export function App() {
       else dispatch({ type: 'replaceClipMedia', clipId: clip.id, media: processed })
       return true
     },
-    [project.media, dispatch, toast],
+    [dispatch, toast],
   )
 
   const cleanVoice = useCallback(
     async (clip: Clip, level: 'light' | 'medium' | 'strong' | CleanOptions) => {
       const media = clip.mediaId ? project.media[clip.mediaId] : undefined
       if (!media) return
-      toast.info('Limpando a voz…', { duration: 2500 })
-      try {
-        const r = await window.api.cleanAudio(media.path, clip.in, clip.duration * (clip.speed || 1), level)
-        if (applyProcessedAudio(clip, r, 'voz limpa')) toast.success('Ruído removido', { detail: media.kind === 'video' ? 'O áudio limpo foi para uma trilha de áudio.' : undefined })
-      } catch (err) {
-        toast.error('Não foi possível limpar a voz', { detail: errorText(err) })
-      }
+      await runTask('clean', 'Limpando a voz…', clip, 'Não foi possível limpar a voz', () => window.api.cleanAudio(media.path, clip.in, clip.duration * (clip.speed || 1), level), (r, now) => {
+        if (applyProcessedAudio(now, r, 'voz limpa')) toast.success('Ruído removido', { detail: media.kind === 'video' ? 'O áudio limpo foi para uma trilha de áudio.' : undefined })
+      })
     },
-    [project.media, applyProcessedAudio, toast],
+    [project.media, runTask, applyProcessedAudio, toast],
   )
 
   // ---------- Batidas ----------
@@ -467,14 +502,14 @@ export function App() {
       items.push({ label: 'Rampa de velocidade', icon: TrendingUp, submenu: SPEED_RAMPS.map((r) => ({ label: r.name, onClick: () => dispatch({ type: 'speedRamp', clipId: clip.id, factors: r.factors }) })) })
     }
     if (media?.kind === 'video') {
-      items.push({ label: 'Congelar quadro no cursor', icon: Snowflake, onClick: () => void freezeFrame(clip) })
-      items.push({ label: 'Inverter (reverso)', icon: Rewind, disabled: !!reversing, onClick: () => void reverseClip(clip) })
+      items.push({ label: 'Congelar quadro no cursor', icon: Snowflake, disabled: !!task, onClick: () => void freezeFrame(clip) })
+      items.push({ label: 'Inverter (reverso)', icon: Rewind, disabled: !!task, onClick: () => void reverseClip(clip) })
       items.push({ label: 'Remover fundo (IA)…', icon: Eraser, onClick: () => setBgClip(clip.id) })
     }
     if (media?.kind === 'video' && media.hasAudio && !clip.audioDetached) items.push({ label: 'Separar áudio do vídeo', icon: Split, onClick: () => dispatch({ type: 'detachAudio', clipId: clip.id }) })
     if (audible) items.push({ label: 'Separar voz e instrumentos…', icon: Sparkles, onClick: () => setStemsClip(clip.id) })
     if (audible) {
-      items.push({ label: 'Limpar voz (remover ruído)', icon: AudioWaveform, submenu: [
+      items.push({ label: 'Limpar voz (remover ruído)', icon: AudioWaveform, disabled: !!task, submenu: [
         { label: 'Leve', onClick: () => void cleanVoice(clip, 'light') },
         { label: 'Média', onClick: () => void cleanVoice(clip, 'medium') },
         { label: 'Forte', onClick: () => void cleanVoice(clip, 'strong') },
@@ -524,10 +559,22 @@ export function App() {
     items.push(
       { label: 'Mostrar na pasta', icon: FolderOpen, onClick: () => void window.api.showInFolder(media.path) },
       { separator: true },
-      { label: 'Remover do projeto', icon: Trash2, danger: true, onClick: () => dispatch({ type: 'removeMedia', mediaId: media.id }) },
+      { label: 'Remover do projeto', icon: Trash2, danger: true, onClick: () => void removeMedia(media.id) },
     )
     setMenu({ x: e.clientX, y: e.clientY, items })
   }
+
+  /** Remover uma mídia leva junto os clipes que a usam: avisa antes. */
+  const removeMedia = async (mediaId: string) => {
+    const warning = mediaRemovalWarning(projectRef.current, mediaId)
+    if (warning && !(await confirm({ title: 'Remover mídia do projeto?', message: warning, confirmLabel: 'Remover', danger: true }))) return
+    dispatch({ type: 'removeMedia', mediaId })
+  }
+
+  // Referências estáveis: sem isto o memo da Timeline não vale e ela redesenha a cada tick do cursor.
+  const timelineMenuRef = useRef(openTimelineMenu)
+  timelineMenuRef.current = openTimelineMenu
+  const onTimelineMenu = useCallback((...args: Parameters<typeof openTimelineMenu>) => timelineMenuRef.current(...args), [])
 
   // Seleciona o clipe de texto recém-criado.
   const lastClipCount = useRef(project.clips.length)
@@ -634,22 +681,32 @@ export function App() {
     [dirty, confirm, projectName],
   )
 
+  /** A cópia de recuperação é a única do trabalho não salvo: nada a apaga sem perguntar. */
+  const confirmDropRecovery = async () =>
+    !recovery || (await confirm({ title: 'Descartar a cópia de recuperação?', message: 'É a única cópia do trabalho que não foi salvo. Ela será apagada.', confirmLabel: 'Descartar', danger: true }))
+  const dropRecovery = () => {
+    setRecovery(null)
+    void window.api.autosave(null)
+  }
+
   const open = async () => {
-    if (!(await canDiscard())) return
+    if (!(await canDiscard()) || !(await confirmDropRecovery())) return
     const res = await window.api.openProject()
     if (!res) return
     try {
       openJson(res.json, res.filePath, true)
+      if (recovery) dropRecovery()
     } catch (err) {
       toast.error('Não foi possível abrir o projeto', { detail: errorText(err) })
     }
   }
 
   const openRecent = async (path: string) => {
-    if (!(await canDiscard())) return
+    if (!(await canDiscard()) || !(await confirmDropRecovery())) return
     try {
       const res = await window.api.openProjectPath(path)
       openJson(res.json, res.filePath, true)
+      if (recovery) dropRecovery()
     } catch (err) {
       toast.error('Não foi possível abrir o projeto', { detail: errorText(err) })
     }
@@ -658,28 +715,40 @@ export function App() {
   openRecentRef.current = (p) => void openRecent(p)
 
   const newFromTemplate = async (t: Template) => {
-    if (!(await canDiscard())) return
+    if (!(await canDiscard()) || !(await confirmDropRecovery())) return
     loadProject(t.build(), null, true)
-    setRecovery(null)
-    void window.api.autosave(null)
+    dropRecovery()
   }
 
   // Início: projeto passado pelo sistema (duplo clique num .edproj) ou tela inicial.
   useEffect(() => {
     let alive = true
     void (async () => {
-      const initial = await window.api.initialProject()
+      const [initial, saved] = await Promise.all([window.api.initialProject(), window.api.readAutosave().catch(() => null)])
       if (!alive) return
-      if (initial) {
+      const tryOpen = (json: string, path: string | null, clean: boolean) => {
         try {
-          openJson(initial.json, initial.filePath, true)
-          return
+          openJson(json, path, clean)
+          return true
         } catch (err) {
           toast.error('Não foi possível abrir o projeto', { detail: errorText(err) })
+          return false
         }
       }
-      const saved = await window.api.readAutosave()
-      if (!alive) return
+      const plan = startupPlan(initial, saved)
+      if (initial && plan === 'open' && tryOpen(initial.json, initial.filePath, true)) return
+      if (initial && saved && plan === 'ask') {
+        const file = initial.filePath.split(/[\\/]/).pop()
+        const when = new Date(saved.savedAt).toLocaleString('pt-BR')
+        if (await confirm({ title: 'Recuperar o trabalho não salvo?', message: `Há uma cópia automática de ${when} que não foi salva. Recuperá-la em vez de abrir “${file}”?`, confirmLabel: 'Recuperar', cancelLabel: 'Abrir o arquivo' })) {
+          if (tryOpen(saved.json, null, false)) return
+        } else if (await confirm({ title: 'Descartar a cópia de recuperação?', message: `Para abrir “${file}” a cópia precisa ser apagada. Se preferir mantê-la, ela fica na tela inicial.`, confirmLabel: 'Descartar e abrir', cancelLabel: 'Manter a cópia', danger: true })) {
+          if (tryOpen(initial.json, initial.filePath, true)) {
+            void window.api.autosave(null)
+            return
+          }
+        }
+      }
       setRecovery(saved)
       setScreen('welcome')
     })()
@@ -761,16 +830,23 @@ export function App() {
   }
 
   // ---------- Teclado ----------
-  useEffect(() => {
-    if (screen !== 'editor') return
-    const keymap = buildKeymap(shortcuts)
-    const onKey = (e: KeyboardEvent) => {
-      const el = e.target as HTMLElement
-      if (el.tagName === 'SELECT' || el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !['range', 'checkbox', 'color'].includes((el as HTMLInputElement).type))) return
+  // Um só ouvinte, que chama sempre a versão atual: uma lista de dependências incompleta deixava abrir/salvar desatualizados.
+  const onKeyRef = useRef<(e: KeyboardEvent) => void>(() => {})
+  onKeyRef.current = (e: KeyboardEvent) => {
+      if (screen !== 'editor' && screen !== 'dj') return
       if (dialog || stemsClip || document.querySelector('.modal')) return
       const combo = comboOf(e)
-      const id = combo ? keymap.get(combo) : undefined
-      if (!id) return
+      const id = combo ? buildKeymap(shortcuts).get(combo) : undefined
+      if (!combo || !id) return
+      // No Modo DJ só salvar; vale mesmo com o foco num campo.
+      if (screen === 'dj') {
+        if (id !== 'save' && id !== 'saveAs') return
+        e.preventDefault()
+        if (!e.repeat) void save(id === 'saveAs')
+        return
+      }
+      const el = e.target as HTMLElement
+      if (controlOwnsKey({ tagName: el.tagName, type: (el as HTMLInputElement).type, role: el.getAttribute?.('role'), isContentEditable: el.isContentEditable }, combo)) return
       // Segurar a tecla só repete o que faz sentido repetir (desfazer, andar quadro a quadro); o resto (play, marcador, dividir…) age uma vez.
       if (e.repeat && !['undo', 'redo', 'frameBack', 'frameForward', 'secondBack', 'secondForward', 'back5'].includes(id)) return
       switch (id) {
@@ -875,11 +951,12 @@ export function App() {
           break
       }
       e.preventDefault()
-    }
+  }
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => onKeyRef.current(e)
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [screen, undo, redo, save, togglePlay, split, addText, removeSelected, seek, time, duration, project.fps, dialog, stemsClip, shortcuts])
+  }, [])
 
   // Mantém seleções coerentes com desfazer/refazer.
   useEffect(() => {
@@ -895,10 +972,10 @@ export function App() {
     document.title = screen === 'editor' || screen === 'dj' ? `${dirty ? '• ' : ''}${projectName} — Miszt Studio` : 'Miszt Studio'
   }, [screen, projectName, dirty])
 
-  const selectClips = (ids: string[]) => {
+  const selectClips = useCallback((ids: string[]) => {
     setSelection(ids)
     if (ids.length) setSelectedTrack(null)
-  }
+  }, [])
 
   const [hasProject, setHasProject] = useState(false)
   useEffect(() => {
@@ -1010,9 +1087,7 @@ export function App() {
           onOpenRecent={openRecent}
           onRecover={recover}
           onDiscardRecovery={async () => {
-            if (!(await confirm({ title: 'Descartar a cópia de recuperação?', message: 'É a única cópia do trabalho que não foi salvo. Ela será apagada.', confirmLabel: 'Descartar', danger: true }))) return
-            setRecovery(null)
-            void window.api.autosave(null)
+            if (await confirmDropRecovery()) dropRecovery()
           }}
         />
       )}
@@ -1028,7 +1103,7 @@ export function App() {
               proxyProgress={proxyProgress}
               onImport={importMedia}
               onAdd={(mediaId) => dispatch({ type: 'addClip', mediaId, start: time })}
-              onRemove={(mediaId) => dispatch({ type: 'removeMedia', mediaId })}
+              onRemove={(mediaId) => void removeMedia(mediaId)}
               onProxy={(mediaId) => requestProxy(project.media[mediaId])}
               onContextMenu={openMediaMenu}
               onImportLink={() => setLinkOpen(true)}
@@ -1090,7 +1165,7 @@ export function App() {
                 onSeek={seek}
                 onSelect={selectClips}
                 onZoom={setZoom}
-                onContextMenu={openTimelineMenu}
+                onContextMenu={onTimelineMenu}
               />
             ) : (
               <Mixer
@@ -1198,6 +1273,7 @@ export function App() {
       {recordOpen && (
         <RecordDialog
           at={time}
+          otherRecording={() => !!djRef.current?.recording}
           onPlay={(on) => {
             if (on) setPlaying(true)
             else setPlaying(false)
@@ -1221,6 +1297,7 @@ export function App() {
       {screenOpen && (
         <ScreenRecordDialog
           at={time}
+          otherRecording={() => !!djRef.current?.recording}
           onClose={() => setScreenOpen(false)}
           onDone={(r, at) => {
             setScreenOpen(false)
@@ -1245,6 +1322,17 @@ export function App() {
       {exportOpen && <ExportDialog project={project} duration={duration} name={projectName === 'Sem título' ? 'video' : projectName} onExport={runExport} onClose={() => setExportOpen(false)} />}
 
       <ExportQueue />
+      {task && (
+        <div role="status" className="toast info" style={{ position: 'fixed', top: 52, left: '50%', transform: 'translateX(-50%)', zIndex: 40, alignItems: 'center', animation: 'none' }}>
+          <Loader2 size={16} className="spin" />
+          <div className="toast-body">
+            <strong>{task.canceled ? 'Cancelando…' : task.label}</strong>
+          </div>
+          <button className="btn small" onClick={cancelTask} disabled={task.canceled}>
+            Cancelar
+          </button>
+        </div>
+      )}
       {historyOpen && screen === 'editor' && (
         <HistoryPanel
           history={history}
